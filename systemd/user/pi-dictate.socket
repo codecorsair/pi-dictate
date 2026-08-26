@@ -1,0 +1,14 @@
+# Managed by pi-dictate install.sh
+[Unit]
+Description=Pi local dictation socket
+
+[Socket]
+ListenStream=%t/pi-dictate.sock
+SocketMode=0600
+DirectoryMode=0700
+Accept=no
+Service=pi-dictate.service
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
