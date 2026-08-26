@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
+import math
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import BinaryIO, Callable, Protocol
@@ -24,6 +27,7 @@ PW_RECORD_COMMAND = [
     "-",
 ]
 MAX_STDERR_BYTES = 64 * 1024
+AUDIO_LEVEL_WINDOW_BYTES = 3_200  # 100 ms of mono 16 kHz signed-16 PCM
 
 
 class Process(Protocol):
@@ -95,11 +99,17 @@ class PwRecorder:
         self._duration_limited = False
         self._duration_stop_at: float | None = None
         self._reported = False
+        self._audio_level = 0.0
 
     @property
     def buffered_bytes(self) -> int:
         with self._lock:
             return len(self._pcm)
+
+    @property
+    def audio_level(self) -> float:
+        with self._lock:
+            return self._audio_level
 
     def start(self) -> None:
         if self._process is not None:
@@ -223,10 +233,15 @@ class PwRecorder:
 
     def _drain_stdout(self) -> None:
         process = self._require_process()
+        level_window = bytearray()
         while True:
-            chunk = process.stdout.read(64 * 1024)
+            chunk = process.stdout.read(AUDIO_LEVEL_WINDOW_BYTES)
             if not chunk:
                 return
+            level_window.extend(chunk)
+            while len(level_window) >= AUDIO_LEVEL_WINDOW_BYTES:
+                self._update_audio_level(level_window[:AUDIO_LEVEL_WINDOW_BYTES])
+                del level_window[:AUDIO_LEVEL_WINDOW_BYTES]
             with self._lock:
                 if self._duration_limited:
                     continue
@@ -239,6 +254,19 @@ class PwRecorder:
                     continue
             if process.poll() is None:
                 self._signal_group(process, signal.SIGTERM)
+
+    def _update_audio_level(self, chunk: bytes) -> None:
+        sample_bytes = len(chunk) - (len(chunk) % 2)
+        if sample_bytes == 0:
+            return
+        samples = array("h")
+        samples.frombytes(chunk[:sample_bytes])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
+        level = 0.0 if rms == 0 else max(0.0, min(1.0, (20 * math.log10(rms) + 60) / 60))
+        with self._lock:
+            self._audio_level = max(level, self._audio_level * 0.65)
 
     def _drain_stderr(self) -> None:
         process = self._require_process()

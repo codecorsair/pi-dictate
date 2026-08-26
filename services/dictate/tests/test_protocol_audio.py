@@ -7,6 +7,7 @@ from pi_dictate_service.protocol import (
     MAX_FRAME_BYTES,
     MAX_ID_BYTES,
     MAX_TRANSCRIPT_BYTES,
+    PROTOCOL_VERSION,
     FrameDecoder,
     ProtocolError,
     encode_frame,
@@ -18,10 +19,10 @@ class FrameDecoderTests(unittest.TestCase):
     def test_decodes_fragmented_and_multiple_frames(self) -> None:
         decoder = FrameDecoder()
 
-        self.assertEqual(decoder.feed(b'{"version":1'), [])
+        self.assertEqual(decoder.feed(f'{{"version":{PROTOCOL_VERSION}'.encode()), [])
         frames = decoder.feed(
             b',"type":"ping","requestId":"one"}\n'
-            b'{"version":1,"type":"ping","requestId":"two"}\n'
+            + f'{{"version":{PROTOCOL_VERSION},"type":"ping","requestId":"two"}}\n'.encode()
         )
 
         self.assertEqual([frame["requestId"] for frame in frames], ["one", "two"])
@@ -41,14 +42,14 @@ class FrameDecoderTests(unittest.TestCase):
 class RequestValidationTests(unittest.TestCase):
     def test_requires_exact_fields_bounded_ids_and_supported_version(self) -> None:
         request = parse_request(
-            {"version": 1, "type": "start", "requestId": "r1", "generationId": "g1"}
+            {"version": PROTOCOL_VERSION, "type": "start", "requestId": "r1", "generationId": "g1"}
         )
         self.assertEqual(request.generation_id, "g1")
 
         with self.assertRaises(ProtocolError) as unknown:
             parse_request(
                 {
-                    "version": 1,
+                    "version": PROTOCOL_VERSION,
                     "type": "start",
                     "requestId": "r1",
                     "generationId": "g1",
@@ -61,7 +62,7 @@ class RequestValidationTests(unittest.TestCase):
         with self.assertRaises(ProtocolError) as long_id:
             parse_request(
                 {
-                    "version": 1,
+                    "version": PROTOCOL_VERSION,
                     "type": "ping",
                     "requestId": "é" * ((MAX_ID_BYTES // 2) + 1),
                 }
@@ -69,7 +70,7 @@ class RequestValidationTests(unittest.TestCase):
         self.assertEqual(long_id.exception.code, "invalid_request")
 
         with self.assertRaises(ProtocolError) as unsupported:
-            parse_request({"version": 2, "type": "hello", "requestId": "r2"})
+            parse_request({"version": PROTOCOL_VERSION + 1, "type": "hello", "requestId": "r2"})
         self.assertEqual(unsupported.exception.code, "unsupported_version")
         self.assertTrue(unsupported.exception.close_connection)
 
@@ -78,12 +79,12 @@ class RequestValidationTests(unittest.TestCase):
             with self.subTest(request_type=request_type):
                 with self.assertRaises(ProtocolError) as failed:
                     parse_request(
-                        {"version": 1, "type": request_type, "requestId": "request"}
+                        {"version": PROTOCOL_VERSION, "type": request_type, "requestId": "request"}
                     )
                 self.assertEqual(failed.exception.code, "invalid_request")
 
         with self.assertRaises(ProtocolError) as surrogate:
-            parse_request({"version": 1, "type": "ping", "requestId": "\ud800"})
+            parse_request({"version": PROTOCOL_VERSION, "type": "ping", "requestId": "\ud800"})
         self.assertEqual(surrogate.exception.request_id, "")
 
         huge_integer = b'{"version":' + (b"9" * 5000) + b',"type":"hello","requestId":"r"}\n'
@@ -96,13 +97,13 @@ class RequestValidationTests(unittest.TestCase):
         oversized = "x" * (MAX_ID_BYTES + 1)
         with self.assertRaises(ProtocolError) as unsupported:
             parse_request(
-                {"version": 2, "type": "hello", "requestId": oversized}
+                {"version": PROTOCOL_VERSION + 1, "type": "hello", "requestId": oversized}
             )
         self.assertEqual(unsupported.exception.request_id, "")
 
         encoded = encode_frame(
             {
-                "version": 1,
+                "version": PROTOCOL_VERSION,
                 "type": "error",
                 "requestId": oversized,
                 "generationId": "\ud800",
@@ -118,7 +119,7 @@ class RequestValidationTests(unittest.TestCase):
         with self.assertRaises(ProtocolError) as transcript:
             encode_frame(
                 {
-                    "version": 1,
+                    "version": PROTOCOL_VERSION,
                     "type": "result",
                     "generationId": "g1",
                     "transcript": "é" * ((MAX_TRANSCRIPT_BYTES // 2) + 1),
@@ -128,7 +129,7 @@ class RequestValidationTests(unittest.TestCase):
 
         encoded = encode_frame(
             {
-                "version": 1,
+                "version": PROTOCOL_VERSION,
                 "type": "error",
                 "requestId": "r1",
                 "code": "failed",

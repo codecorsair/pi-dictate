@@ -73,24 +73,24 @@ class UnixLoopTests(unittest.TestCase):
 
     def test_accepts_fragmented_requests_and_writes_persistent_responses(self) -> None:
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":"hello",')
+            client.sendall(b'{"version":2,"type":"hello",')
             client.sendall(b'"requestId":"hello"}\n')
             self.assertEqual(self.receive_frame(client)["type"], "pong")
 
-            client.sendall(b'{"version":1,"type":"ping","requestId":"ping"}\n')
+            client.sendall(b'{"version":2,"type":"ping","requestId":"ping"}\n')
             pong = self.receive_frame(client)
             self.assertEqual(pong["requestId"], "ping")
             self.assertEqual(pong["service"], "pi-dictate")
 
     def test_valid_state_error_keeps_open_but_malformed_frame_errors_once_then_closes(self) -> None:
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":"hello","requestId":"hello"}\n')
+            client.sendall(b'{"version":2,"type":"hello","requestId":"hello"}\n')
             self.receive_frame(client)
             client.sendall(
-                b'{"version":1,"type":"stop","requestId":"stop","generationId":"g"}\n'
+                b'{"version":2,"type":"stop","requestId":"stop","generationId":"g"}\n'
             )
             self.assertEqual(self.receive_frame(client)["code"], "invalid_state")
-            client.sendall(b'{"version":1,"type":"ping","requestId":"ping"}\n')
+            client.sendall(b'{"version":2,"type":"ping","requestId":"ping"}\n')
             self.assertEqual(self.receive_frame(client)["type"], "pong")
 
             client.sendall(b'{broken}\n')
@@ -101,9 +101,9 @@ class UnixLoopTests(unittest.TestCase):
 
     def test_malicious_json_values_do_not_crash_the_service(self) -> None:
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":[],"requestId":"bad-type"}\n')
+            client.sendall(b'{"version":2,"type":[],"requestId":"bad-type"}\n')
             self.assertEqual(self.receive_frame(client)["code"], "invalid_request")
-            client.sendall(b'{"version":1,"type":"ping","requestId":"\\ud800"}\n')
+            client.sendall(b'{"version":2,"type":"ping","requestId":"\\ud800"}\n')
             self.assertEqual(self.receive_frame(client)["code"], "invalid_request")
 
         with self.connect() as client:
@@ -115,14 +115,14 @@ class UnixLoopTests(unittest.TestCase):
             self.assertEqual(client.recv(1), b"")
 
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":"hello","requestId":"healthy"}\n')
+            client.sendall(b'{"version":2,"type":"hello","requestId":"healthy"}\n')
             self.assertEqual(self.receive_frame(client)["type"], "pong")
 
     def test_closes_non_reading_client_before_output_queue_can_grow_unbounded(self) -> None:
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":"hello","requestId":"hello"}\n')
+            client.sendall(b'{"version":2,"type":"hello","requestId":"hello"}\n')
             self.receive_frame(client)
-            ping = b'{"version":1,"type":"ping","requestId":"p"}\n'
+            ping = b'{"version":2,"type":"ping","requestId":"p"}\n'
             try:
                 client.sendall(ping * 1200)
             except BrokenPipeError:
@@ -139,7 +139,7 @@ class UnixLoopTests(unittest.TestCase):
             self.assertLessEqual(len(received), 64 * 1024)
 
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":"hello","requestId":"healthy"}\n')
+            client.sendall(b'{"version":2,"type":"hello","requestId":"healthy"}\n')
             self.assertEqual(self.receive_frame(client)["type"], "pong")
 
     def test_rejects_connections_above_the_fixed_limit(self) -> None:
@@ -148,7 +148,7 @@ class UnixLoopTests(unittest.TestCase):
             time.sleep(0.1)
             overflow = self.connect()
             try:
-                overflow.sendall(b'{"version":1,"type":"hello","requestId":"overflow"}\n')
+                overflow.sendall(b'{"version":2,"type":"hello","requestId":"overflow"}\n')
                 with self.assertRaises((ConnectionResetError, BrokenPipeError)):
                     if overflow.recv(1) == b"":
                         raise ConnectionResetError
@@ -161,12 +161,12 @@ class UnixLoopTests(unittest.TestCase):
     def test_client_reset_does_not_crash_the_service(self) -> None:
         reset_client = self.connect()
         reset_client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-        reset_client.sendall(b'{"version":1,"type":"hello","requestId":"abandoned"}\n')
+        reset_client.sendall(b'{"version":2,"type":"hello","requestId":"abandoned"}\n')
         reset_client.close()
         time.sleep(0.15)
 
         with self.connect() as client:
-            client.sendall(b'{"version":1,"type":"hello","requestId":"hello"}\n')
+            client.sendall(b'{"version":2,"type":"hello","requestId":"hello"}\n')
             self.assertEqual(self.receive_frame(client)["type"], "pong")
 
 

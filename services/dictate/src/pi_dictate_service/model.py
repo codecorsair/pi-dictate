@@ -86,12 +86,13 @@ class NemoParakeetModel:
         os.environ["NEMO_OFFLINE"] = "1"
 
         import numpy
-        from nemo.collections.asr.models import ASRModel
+        import torch
+        from nemo.collections.asr.models import EncDecRNNTBPEModel
         from omegaconf import open_dict
 
-        model = ASRModel.restore_from(
+        model = EncDecRNNTBPEModel.restore_from(
             restore_path=str(self._model_path),
-            map_location="cuda",
+            map_location=torch.device("cuda"),
         )
         model.to("cuda")
         model.eval()

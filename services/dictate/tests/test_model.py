@@ -35,13 +35,15 @@ class FakeNemoModel:
         return [type("Hypothesis", (), {"text": "hello locally"})()]
 
 
-class FakeASRModel:
+class FakeConcreteParakeetModel:
     restored_path: str | None = None
+    restored_location: object | None = None
     restored: FakeNemoModel | None = None
 
     @classmethod
-    def restore_from(cls, restore_path: str, map_location: str) -> FakeNemoModel:
+    def restore_from(cls, restore_path: str, map_location: object) -> FakeNemoModel:
         cls.restored_path = restore_path
+        cls.restored_location = map_location
         self = FakeNemoModel()
         cls.restored = self
         return self
@@ -69,28 +71,29 @@ class NemoParakeetModelTests(unittest.TestCase):
                     boost_alpha=0.5,
                     expected_sha256=hashlib.sha256(b"model").hexdigest(),
                 )
-                self.assertIsNone(FakeASRModel.restored_path)
+                self.assertIsNone(FakeConcreteParakeetModel.restored_path)
 
                 adapter.load()
                 transcript = adapter.transcribe([0.0, 0.5])
 
                 self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
                 self.assertEqual(os.environ["TRANSFORMERS_OFFLINE"], "1")
-                self.assertEqual(FakeASRModel.restored_path, str(model_path))
-                self.assertTrue(FakeASRModel.restored.eval_called)
-                self.assertEqual(FakeASRModel.restored.to_device, "cuda")
+                self.assertEqual(FakeConcreteParakeetModel.restored_path, str(model_path))
+                self.assertEqual(FakeConcreteParakeetModel.restored_location, "device:cuda")
+                self.assertTrue(FakeConcreteParakeetModel.restored.eval_called)
+                self.assertEqual(FakeConcreteParakeetModel.restored.to_device, "cuda")
                 self.assertEqual(transcript, "hello locally")
-                self.assertEqual(FakeASRModel.restored.audio, [([0.0, 0.5], "float32")])
+                self.assertEqual(FakeConcreteParakeetModel.restored.audio, [([0.0, 0.5], "float32")])
                 self.assertEqual(
-                    FakeASRModel.restored.decoding_config["greedy"]["boosting_tree"]["key_phrases_list"],
+                    FakeConcreteParakeetModel.restored.decoding_config["greedy"]["boosting_tree"]["key_phrases_list"],
                     ["JSON", "npm test"],
                 )
                 self.assertEqual(
-                    FakeASRModel.restored.decoding_config["greedy"]["boosting_tree_alpha"],
+                    FakeConcreteParakeetModel.restored.decoding_config["greedy"]["boosting_tree_alpha"],
                     0.5,
                 )
                 self.assertEqual(
-                    FakeASRModel.restored.transcribe_options,
+                    FakeConcreteParakeetModel.restored.transcribe_options,
                     {"batch_size": 1, "num_workers": 0, "verbose": False},
                 )
 
@@ -123,12 +126,14 @@ class NemoParakeetModelTests(unittest.TestCase):
         collections = ModuleType("nemo.collections")
         asr = ModuleType("nemo.collections.asr")
         models = ModuleType("nemo.collections.asr.models")
-        models.ASRModel = FakeASRModel
+        models.EncDecRNNTBPEModel = FakeConcreteParakeetModel
         asr.models = models
         collections.asr = asr
         nemo.collections = collections
         omegaconf = ModuleType("omegaconf")
         omegaconf.open_dict = lambda _config: nullcontext()
+        torch = ModuleType("torch")
+        torch.device = lambda name: f"device:{name}"
         return {
             "nemo": nemo,
             "nemo.collections": collections,
@@ -136,6 +141,7 @@ class NemoParakeetModelTests(unittest.TestCase):
             "nemo.collections.asr.models": models,
             "numpy": FakeNumpy("numpy"),
             "omegaconf": omegaconf,
+            "torch": torch,
         }
 
 

@@ -1,4 +1,4 @@
-"""Bounded newline-delimited JSON protocol primitives for dictate protocol v1."""
+"""Bounded newline-delimited JSON protocol primitives for dictate protocol v2."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import json
 from typing import Any, Mapping
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_FRAME_BYTES = 64 * 1024
 MAX_TRANSCRIPT_BYTES = 32 * 1024
 MAX_ERROR_DETAIL_BYTES = 2 * 1024
