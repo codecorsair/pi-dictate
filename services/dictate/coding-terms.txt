@@ -35,3 +35,11 @@ Unix socket
 Vite
 Wayland
 WebSocket
+YAML
+pi-sbx
+shd.build
+pi-interactive-subagents
+pi-todo-herdr
+herdr
+harness-tools
+Gitea
