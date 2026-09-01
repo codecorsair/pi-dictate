@@ -1,5 +1,5 @@
 {
-  "name": "@_jb/pi-dictate",
+  "name": "@jbcode/pi-dictate",
   "version": "0.1.0",
   "description": "Pi extension for local Linux voice dictation through a Unix socket service.",
   "type": "module",
