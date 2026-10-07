@@ -96,7 +96,7 @@ MODEL=/path/to/parakeet-tdt-0.6b-v3.nemo
   --model-sha256 "$(sha256sum "$MODEL" | cut -d' ' -f1)"
 ```
 
-The installer preserves valid existing model archives, dictionaries, configuration, and credentials on reinstall. Local and cloud modes use different systemd network hardening. Local mode denies IP networking; cloud mode permits IPv4/IPv6 for provider DNS and TLS while the base unit denies `bind()` and `listen()`, preventing a TCP listener. A backend/hardening mismatch fails closed. Cloud mode does not provide a stable hostname allowlist because provider addresses can change.
+The installer preserves valid existing model archives, dictionaries, configuration, and credentials on reinstall. Local and cloud modes use different systemd network hardening. Local mode allows only Unix sockets and denies IP networking. Its managed drop-in resets the base syscall filter to permit both `bind()` and `listen()` for CUDA's required local Unix IPC during model startup. `PrivateNetwork=yes` isolates CUDA's abstract Unix listener in the service's private network namespace. Cloud mode leaves the base denial of both `bind()` and `listen()` unchanged, does not enable a private network namespace, and permits IPv4/IPv6 for provider DNS and TLS, but not a TCP listener. Filesystem protection is unchanged in both modes. A backend/hardening mismatch or modified managed policy fails closed. Cloud mode does not provide a stable hostname allowlist because provider addresses can change.
 
 ## Socket and sandbox boundary
 
@@ -241,7 +241,7 @@ pw-record --raw --format s16 --rate 16000 --channels 1 - >/dev/null
 nvidia-smi
 ```
 
-Press `Ctrl+C` after checking capture. Confirm the model archive checksum and that the local systemd unit still denies IP networking. A local preparation failure must not start the recorder.
+Press `Ctrl+C` after checking capture. Confirm the model archive checksum and that the local systemd unit still denies IP networking. CUDA model startup requires a local abstract Unix listener, so the managed local drop-in must reset `SystemCallFilter=` and enable `PrivateNetwork=yes`, alongside `RestrictAddressFamilies=AF_UNIX` and `IPAddressDeny=any`. Run `./services/dictate/install.sh configure --backend local` to regenerate the managed policy rather than adding an unvalidated override. A local preparation failure must not start the recorder.
 
 ### Cloud key, DNS, TLS, or provider failure
 

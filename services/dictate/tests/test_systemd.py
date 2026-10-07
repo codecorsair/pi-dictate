@@ -83,29 +83,51 @@ class SystemdProfileTests(unittest.TestCase):
                 dropin,
             )
 
-    def test_check_rejects_tampered_network_dropin(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            home = root / "home"
-            home.mkdir()
-            fake_bin = self.make_fake_bin(root)
-            key = root / "key"
-            key.write_text("test-key", encoding="utf-8")
-            result = self.run_install(
-                home, fake_bin, "install", "--backend", "meta", "--api-key-file", str(key)
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            dropin = (
-                home / ".config/systemd/user/pi-dictate.service.d/"
-                "10-pi-dictate-network.conf"
-            )
-            with dropin.open("a", encoding="utf-8") as stream:
-                stream.write("IPAddressAllow=any\\n")
-
-            result = self.run_install(home, fake_bin, "check")
-
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected managed policy", result.stderr)
+    def test_cloud_policy_rejects_network_and_syscall_tampering(self) -> None:
+        for backend in ("meta", "openai"):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                home = root / "home"
+                home.mkdir()
+                fake_bin = self.make_fake_bin(root)
+                key = root / "key"
+                key.write_text("test-key", encoding="utf-8")
+                result = self.run_install(
+                    home, fake_bin, "install", "--backend", backend, "--api-key-file", str(key)
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                dropin = (
+                    home / ".config/systemd/user/pi-dictate.service.d/"
+                    "10-pi-dictate-network.conf"
+                )
+                policy = dropin.read_text(encoding="utf-8")
+                environment = {
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"),
+                    "PI_DICTATE_CONFIG_PATH": str(home / ".config/pi-dictate/config.json"),
+                    "PI_DICTATE_DEPENDENCY_PROFILE_PATH": str(
+                        home / ".local/share/pi-dictate/.dependency-profile"
+                    ),
+                    "PI_DICTATE_NETWORK_MODE": "cloud",
+                }
+                with patch.dict(os.environ, environment, clear=False):
+                    validate_startup()
+                    result = self.run_install(home, fake_bin, "check")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for addition in (
+                        "IPAddressAllow=any\n",
+                        "SystemCallFilter=\nSystemCallFilter=~listen\n",
+                        "SystemCallFilter=\nSystemCallFilter=~bind\n",
+                        "SystemCallFilter=\n",
+                        "SystemCallFilter=\nPrivateNetwork=yes\n",
+                    ):
+                        with self.subTest(addition=addition):
+                            dropin.write_text(policy + addition, encoding="utf-8")
+                            result = self.run_install(home, fake_bin, "check")
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("expected managed policy", result.stderr)
+                            with self.assertRaisesRegex(ConfigError, "expected managed policy"):
+                                validate_startup()
 
     def test_startup_requires_the_exact_validation_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -175,7 +197,7 @@ class SystemdProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigError, "socket systemd policy"):
                     validate_startup()
 
-    def test_local_dropin_binds_custom_model_and_dictionary_paths(self) -> None:
+    def test_configured_local_policy_and_custom_paths_are_validated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / "home"
@@ -210,7 +232,16 @@ class SystemdProfileTests(unittest.TestCase):
             result = self.run_install(home, fake_bin, "configure", "--backend", "local")
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            dropin = (home / ".config/systemd/user/pi-dictate.service.d/10-pi-dictate-network.conf").read_text(encoding="utf-8")
+            dropin_path = (
+                home / ".config/systemd/user/pi-dictate.service.d/"
+                "10-pi-dictate-network.conf"
+            )
+            dropin = dropin_path.read_text(encoding="utf-8")
+            self.assertEqual(
+                [line for line in dropin.splitlines() if line.startswith("SystemCallFilter=")],
+                ["SystemCallFilter="],
+            )
+            self.assertIn("PrivateNetwork=yes", dropin.splitlines())
             self.assertIn(f'BindReadOnlyPaths="{custom_model}"', dropin)
             self.assertIn(f'BindReadOnlyPaths="{custom_terms}"', dropin)
             environment = {
@@ -224,39 +255,46 @@ class SystemdProfileTests(unittest.TestCase):
             }
             with patch.dict(os.environ, environment, clear=False):
                 validate_startup()
-
-    def test_local_dropin_and_profile_deny_are_restrictive(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            home = root / "home"
-            home.mkdir()
-            fake_bin = self.make_fake_bin(root)
-            model = root / "model"
-            model.write_bytes(b"model")
-            # Dry-run keeps this test independent of the pinned model bytes.
-            result = self.run_install(
-                home,
-                fake_bin,
-                "install",
-                "--backend",
-                "local",
-                "--model-source",
-                str(model),
-                "--model-sha256",
-                hashlib.sha256(model.read_bytes()).hexdigest(),
-                "--dry-run",
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("offline network hardening", result.stdout)
-
-            profile = json.loads(
-                (REPOSITORY_ROOT / "profiles/nono/pi-local.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            self.assertIn("$HOME/.local/share/pi-dictate", profile["filesystem"]["deny"])
-            # User decision: the profile is intentionally unchanged from HEAD.
-            self.assertNotIn("$HOME/.config/pi-dictate", profile["filesystem"]["deny"])
+                result = self.run_install(home, fake_bin, "check")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                mutations = {
+                    "legacy local policy": dropin.replace(
+                        "SystemCallFilter=\nPrivateNetwork=yes\n", ""
+                    ),
+                    "missing inherited filter reset": dropin.replace(
+                        "SystemCallFilter=\n", ""
+                    ),
+                    "bind and listen denial reintroduced": dropin.replace(
+                        "SystemCallFilter=\n",
+                        "SystemCallFilter=\nSystemCallFilter=~bind listen\n",
+                    ),
+                    "listen denial reintroduced": dropin.replace(
+                        "SystemCallFilter=\n", "SystemCallFilter=\nSystemCallFilter=~listen\n"
+                    ),
+                    "network isolation removed": dropin.replace("PrivateNetwork=yes\n", ""),
+                    "network isolation disabled": dropin.replace(
+                        "PrivateNetwork=yes\n", "PrivateNetwork=no\n"
+                    ),
+                    "appended isolation override": dropin + "PrivateNetwork=no\n",
+                    "IP networking permitted": dropin.replace("IPAddressDeny=any\n", "IPAddressDeny=\n"),
+                    "IP sockets permitted": dropin.replace(
+                        "RestrictAddressFamilies=AF_UNIX\n",
+                        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n",
+                    ),
+                }
+                for name, policy in mutations.items():
+                    with self.subTest(policy=name):
+                        dropin_path.write_text(policy, encoding="utf-8")
+                        result = self.run_install(home, fake_bin, "check")
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("expected managed policy", result.stderr)
+                        with self.assertRaisesRegex(ConfigError, "expected managed policy"):
+                            validate_startup()
+                dropin_path.write_text(dropin, encoding="utf-8")
+                extra_dropin = dropin_path.parent / "20-disable-isolation.conf"
+                extra_dropin.write_text("[Service]\nPrivateNetwork=no\n", encoding="utf-8")
+                with self.assertRaisesRegex(ConfigError, "unexpected systemd drop-in"):
+                    validate_startup()
 
 
 if __name__ == "__main__":

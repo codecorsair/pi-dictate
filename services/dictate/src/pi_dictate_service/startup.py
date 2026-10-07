@@ -86,6 +86,8 @@ def _expected_dropin(network_mode: str, config: DictateConfig) -> str:
                 "Environment=HF_HOME=/tmp/pi-dictate-huggingface",
                 "Environment=TRITON_CACHE_DIR=/tmp/pi-dictate-triton",
                 "Environment=NUMBA_CACHE_DIR=/tmp/pi-dictate-numba",
+                "SystemCallFilter=",
+                "PrivateNetwork=yes",
                 "RestrictAddressFamilies=AF_UNIX",
                 "IPAddressDeny=any",
                 _bind_line(config.selected.model_path),

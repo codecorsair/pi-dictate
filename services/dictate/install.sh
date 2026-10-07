@@ -675,6 +675,8 @@ Environment=NEMO_HOME=/tmp/pi-dictate-nemo
 Environment=HF_HOME=/tmp/pi-dictate-huggingface
 Environment=TRITON_CACHE_DIR=/tmp/pi-dictate-triton
 Environment=NUMBA_CACHE_DIR=/tmp/pi-dictate-numba
+SystemCallFilter=
+PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 EOF
@@ -730,6 +732,8 @@ if backend == "local":
         "Environment=HF_HOME=/tmp/pi-dictate-huggingface",
         "Environment=TRITON_CACHE_DIR=/tmp/pi-dictate-triton",
         "Environment=NUMBA_CACHE_DIR=/tmp/pi-dictate-numba",
+        "SystemCallFilter=",
+        "PrivateNetwork=yes",
         "RestrictAddressFamilies=AF_UNIX",
         "IPAddressDeny=any",
         bind_line(section["modelPath"]),
