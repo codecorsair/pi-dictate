@@ -641,7 +641,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       else if (state === "recording") stopDictation();
     };
 
-    pi.registerShortcut("alt+m", {
+    pi.registerShortcut("alt+v", {
       description: "Start or stop voice dictation",
       handler: async (ctx) => toggleDictation(ctx),
     });

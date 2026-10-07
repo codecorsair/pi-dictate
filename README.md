@@ -1,6 +1,6 @@
 # Pi Dictate
 
-Pi Dictate is a Linux-only push-to-dictate extension. The extension has no microphone, model, GPU, cloud, or credential access. It is a bounded JSON client for the host-owned `pi-dictate-service` Unix socket and pastes one finalized result into Pi's main editor.
+Pi Dictate is a Linux-only push-to-dictate extension for Pi and OMP. The extension has no microphone, model, GPU, cloud, or credential access. It is a bounded JSON client for the host-owned `pi-dictate-service` Unix socket and pastes one finalized result into the main editor.
 
 The configured backend is local by default. Cloud backends are opt-in because their audio leaves the host and may incur provider charges.
 
@@ -23,9 +23,29 @@ All backends require:
 - Linux with PipeWire and `pw-record`;
 - a systemd user session;
 - `uv` for installation;
-- the Pi profile's exact `/run/user/1000/pi-dictate.sock` access, unless the socket path is changed for another UID.
+- access from the Pi or OMP process to the exact `/run/user/1000/pi-dictate.sock`, unless the socket path is changed for another UID.
 
 Local mode additionally requires an NVIDIA GPU with a working CUDA runtime and several gigabytes for the locked environment and model archive. Cloud-only mode does not install NeMo, CUDA, or the Parakeet archive, but it requires a provider key and outbound DNS/TLS access from the host service.
+
+## Load the extension in Pi or OMP
+
+The package name remains `@jbcode/pi-dictate` and existing Pi package installation is supported. Previously installed packages do not pick up checkout changes automatically; to use this checkout's shortcut update, run either command from the repository root:
+
+```bash
+pi -e ./extensions/dictate/index.ts
+omp -e ./extensions/dictate/index.ts
+```
+
+OMP 18.8.3 supports the existing Pi API imports and `pi.extensions` package manifest. For persistent OMP loading, add the package directory to the `extensions` list in `~/.omp/agent/config.yml` (default profile) or `.omp/config.yml` (project):
+
+```yaml
+extensions:
+  - /absolute/path/to/harness-tools/extensions/dictate
+```
+
+Keep any existing extension entries. Named OMP profiles use `~/.omp/profiles/<name>/agent/config.yml`; an agent-directory override changes the user config location. Restart OMP after changing extension loading. Loading the extension does not install the host service or grant sandbox socket access.
+
+`Alt+V` starts/stops dictation in both Pi and OMP; `Alt+N` still cancels. OMP reserves `Alt+M` for model selection and rejects extension shortcuts on that key. Its default Linux bindings leave `Alt+V` and `Alt+N` free (`Alt+V` is a Windows paste-image alternate, but Dictate requires Linux).
 
 ## Install and configure
 
@@ -65,7 +85,7 @@ The installed authority is:
     openai-api-key
 ```
 
-The service validates versioned JSON, selected-backend options, paths, numeric bounds, coding terms, and credential ownership and permissions before starting. Configuration changes require the configure operation and a validated service restart. Do not edit Pi extension source or try to write this directory from Pi.
+The service validates versioned JSON, selected-backend options, paths, numeric bounds, coding terms, and credential ownership and permissions before starting. Configuration changes require the configure operation and a validated service restart. Do not edit extension source or try to write this directory from Pi or OMP.
 
 Local model reuse remains checksum-gated. A custom archive must be accompanied by its explicit SHA-256 and a supported NeMo adapter:
 
@@ -86,20 +106,20 @@ The Pi profile grants access only to the exact service socket:
 /run/user/1000/pi-dictate.sock
 ```
 
-This is a mediated microphone and transcription capability, not a health-only endpoint. Any code running under `pi-local` or a descendant profile can request a recording and receive its finalized transcript. Pi still has no PipeWire, `/dev/snd`, CUDA, model, dictionary, provider-key, or direct provider-network access. The checked-in profile policy is intentionally unchanged; review any local profile policy before exposing the service socket.
+This is a mediated microphone and transcription capability, not a health-only endpoint. Any code running under `pi-local` or a descendant profile can request a recording and receive its finalized transcript. That Pi sandbox still has no PipeWire, `/dev/snd`, CUDA, model, dictionary, provider-key, or direct provider-network access. The checked-in profile policy is intentionally unchanged and is not automatically applied to OMP; review the active sandbox policy before exposing the service socket.
 
-Restart Pi after changing the nono profile or socket exposure. An existing nono process cannot gain a new socket capability in place.
+Restart the sandboxed Pi or OMP process after changing its profile or socket exposure. An existing nono process cannot gain a new socket capability in place.
 
 ## Controls and delivery
 
 | Control | Action |
 | --- | --- |
-| `Alt+M` | Start recording when idle; stop and transcribe while listening |
+| `Alt+V` | Start recording when idle; stop and transcribe while listening |
 | `Alt+N` | Cancel the active generation |
 | `/dictate-cancel` | Cancel the active generation |
 | `/dictate-status` | Open a short read-only hello/ping connection and show backend/model diagnostics |
 
-Shortcuts are registered through Pi's public main-editor APIs. They work while the main editor has focus, not while a selector, confirmation, or custom modal owns input. If a modal opens after recording starts, a successful result still goes only to the main editor.
+Shortcuts use the public extension APIs supported by Pi and OMP. They work while the main editor has focus, not while a selector, confirmation, or custom modal owns input. If a modal opens after recording starts, a successful result still goes only to the main editor.
 
 The footer shows backend-neutral service states:
 
@@ -146,7 +166,7 @@ The service reads host-owned configuration at process startup. A representative 
 }
 ```
 
-The exact defaults are installer-generated. Unknown keys, malformed JSON, unsupported versions, invalid bounds, incompatible options, missing selected keys, symlinks, multi-line credentials, and insecure credential permissions are rejected. OpenAI `delay` is optional; a credentialed live check confirmed `low`, and accepted values are `minimal`, `low`, `medium`, `high`, and `xhigh`. Omitting it keeps the provider default. Provider endpoints are fixed in production and are not configurable through Pi. The service clears ambient proxy variables unless an explicitly reviewed proxy feature is added.
+The exact defaults are installer-generated. Unknown keys, malformed JSON, unsupported versions, invalid bounds, incompatible options, missing selected keys, symlinks, multi-line credentials, and insecure credential permissions are rejected. OpenAI `delay` is optional; a credentialed live check confirmed `low`, and accepted values are `minimal`, `low`, `medium`, `high`, and `xhigh`. Omitting it keeps the provider default. Provider endpoints are fixed in production and are not configurable through Pi or OMP. The service clears ambient proxy variables unless an explicitly reviewed proxy feature is added.
 
 The installer seeds:
 
@@ -164,7 +184,7 @@ systemctl --user restart pi-dictate.service
 
 Local mode captures and transcribes entirely on the host after installation. The runtime uses the pinned local model with offline settings and the systemd unit denies IP networking. No audio file is created. Application-owned buffers are bounded and released after transcription, cancellation, or failure. `LimitCORE=0` and `MemorySwapMax=0` reduce additional persistence where supported. This is best-effort non-persistence, not forensic zeroization: Python, NumPy, PyTorch, CUDA, drivers, host memory management, crash handling, and swap can retain copies outside the service's direct control.
 
-In Meta or OpenAI mode, the service connects and authenticates before recording. It then streams bounded 24 kHz PCM directly to the selected provider while recording. Stop drains `pw-record` completely before sending the provider end/commit marker, waits for one explicit final event, and returns only that bounded text. Audio is not written to disk and is not sent to Pi. Provider partials and wire events remain in the host service. The provider's current retention, terms, security, and billing policies apply to cloud audio and any context sent with the session. Review the links below before opting in, and monitor the provider account for usage charges.
+In Meta or OpenAI mode, the service connects and authenticates before recording. It then streams bounded 24 kHz PCM directly to the selected provider while recording. Stop drains `pw-record` completely before sending the provider end/commit marker, waits for one explicit final event, and returns only that bounded text. Audio is not written to disk and is not sent to Pi or OMP. Provider partials and wire events remain in the host service. The provider's current retention, terms, security, and billing policies apply to cloud audio and any context sent with the session. Review the links below before opting in, and monitor the provider account for usage charges.
 
 Provider references:
 
@@ -181,7 +201,7 @@ Provider references:
 - OpenAI terms: <https://openai.com/policies/terms-of-use/>
 - OpenAI privacy policy: <https://openai.com/policies/privacy-policy/>
 
-The service uses only the documented public endpoints. It does not reuse Pi's provider auth store, put keys in URLs, follow credential-bearing redirects, or use the undocumented `shortwave.facebook.com` Muse Code endpoint.
+The service uses only the documented public endpoints. It does not reuse Pi's or OMP's provider auth store, put keys in URLs, follow credential-bearing redirects, or use the undocumented `shortwave.facebook.com` Muse Code endpoint.
 
 ## Local model, attribution, and measured behavior
 
@@ -211,7 +231,7 @@ systemctl --user status pi-dictate.socket pi-dictate.service
 journalctl --user -u pi-dictate.service -n 100
 ```
 
-The socket should be mode `0600` and owned by the current user. Run `/dictate-status` after a restart to confirm the selected backend and model. Restart Pi after a nono policy change.
+The socket should be mode `0600` and owned by the current user. Run `/dictate-status` after a restart to confirm the selected backend and model. Restart the sandboxed Pi or OMP process after a nono policy change.
 
 ### Local PipeWire, CUDA, or model failure
 
@@ -241,13 +261,13 @@ The service allows one generation globally. A cancelled preparation or inference
 
 ## niri and Ghostty
 
-No compositor-global binding is required. Confirm the live niri configuration does not claim `Alt+M` or `Alt+N`, then validate it outside the Pi sandbox:
+No compositor-global binding is required. Confirm the live niri configuration does not claim `Alt+V` or `Alt+N`, then validate it outside the agent sandbox:
 
 ```bash
 niri validate
 ```
 
-The shortcuts should reach Pi only while its main editor has focus. No `wl-copy`, `wtype`, `ydotool`, X11 injection, or compositor spawn binding is used.
+The shortcuts should reach Pi or OMP only while its main editor has focus. No `wl-copy`, `wtype`, `ydotool`, X11 injection, or compositor spawn binding is used.
 
 ## Uninstall
 
