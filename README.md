@@ -112,6 +112,8 @@ Restart the sandboxed Pi or OMP process after changing its profile or socket exp
 
 ## Controls and delivery
 
+Upgrading from `@jbcode/pi-dictate@0.1.0`? Install `npm:@jbcode/pi-dictate@0.3.0` with `pi install`, then run `/reload` or restart Pi. Start/stop is now `Alt+V` instead of `Alt+M`, including in herdr-app. Cancellation remains `Alt+N`.
+
 | Control | Action |
 | --- | --- |
 | `Alt+V` | Start recording when idle; stop and transcribe while listening |
