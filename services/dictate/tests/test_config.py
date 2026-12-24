@@ -54,6 +54,21 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 parse_config({**base, "openai": {**base["openai"], "termsPath": "relative/terms"}})
 
+    def test_uses_one_hour_idle_default_and_keeps_an_explicit_timeout(self) -> None:
+        config = {
+            "version": 1,
+            "backend": "local",
+            "local": {
+                "adapter": "nemo-parakeet",
+                "modelPath": "/models/parakeet.nemo",
+                "modelSha256": "0" * 64,
+                "termsPath": "/config/coding-terms.txt",
+                "boostAlpha": 1.0,
+            },
+        }
+        self.assertEqual(parse_config(config).idle_seconds, 3600)
+        self.assertEqual(parse_config({**config, "idleSeconds": 900}).idle_seconds, 900)
+
     def test_reads_only_one_trailing_newline_from_a_private_credential(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "key"

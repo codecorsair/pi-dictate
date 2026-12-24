@@ -16,7 +16,7 @@ from typing import Callable, Protocol
 
 from .audio import AudioError, pcm_s16le_to_floats
 from .backend import ProviderError, TranscriptionBackend, TranscriptionTurn, backend_from_config
-from .config import ConfigError, load_config
+from .config import DEFAULT_IDLE_SECONDS, ConfigError, load_config
 from .model import NemoParakeetModel, TranscriptionModel
 from .protocol import (
     MAX_FRAME_BYTES,
@@ -33,7 +33,6 @@ from .protocol import (
 )
 from .recorder import Capture, PwRecorder, RecorderError
 
-DEFAULT_IDLE_SECONDS = 15 * 60
 MAX_CLIENT_CONNECTIONS = 16
 MAX_CONNECTION_OUTPUT_BYTES = MAX_FRAME_BYTES
 LEVEL_EVENT_INTERVAL_SECONDS = 0.1

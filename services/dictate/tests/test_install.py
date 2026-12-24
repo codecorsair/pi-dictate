@@ -283,6 +283,7 @@ class InstallFlowTests(unittest.TestCase):
         config_path = self.home / ".config/pi-dictate/config.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
         config["openai"]["delay"] = "low"
+        config["idleSeconds"] = 900
         config_path.write_text(json.dumps(config), encoding="utf-8")
         config_path.chmod(0o600)
 
@@ -291,6 +292,7 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         configured = json.loads(config_path.read_text(encoding="utf-8"))
         self.assertEqual(configured["openai"]["delay"], "low")
+        self.assertEqual(configured["idleSeconds"], 900)
 
     def test_meta_configure_preserves_valid_language_bias(self) -> None:
         source = self.root / "meta-key"
@@ -332,6 +334,7 @@ class InstallFlowTests(unittest.TestCase):
         config = json.loads(
             (self.home / ".config/pi-dictate/config.json").read_text(encoding="utf-8")
         )
+        self.assertEqual(config["idleSeconds"], 3600)
         self.assertEqual(config["local"]["modelSha256"], digest)
         installed = self.home / (
             ".local/share/pi-dictate/models/parakeet-tdt-0.6b-v3/"

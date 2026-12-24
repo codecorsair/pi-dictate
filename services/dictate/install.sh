@@ -245,7 +245,7 @@ if isinstance(version, bool) or version != 1:
 backend = data.get("backend")
 if not isinstance(backend, str) or backend not in {"local", "meta", "openai"}:
     raise SystemExit("Invalid pi-dictate configuration: unsupported backend")
-idle = data.get("idleSeconds", 900)
+idle = data.get("idleSeconds", 3600)
 if isinstance(idle, bool) or not isinstance(idle, int) or not 60 <= idle <= 86400:
     raise SystemExit("Invalid pi-dictate configuration: idleSeconds must be an integer in bounds")
 
@@ -519,7 +519,7 @@ legacy_idle = os.environ.get("CONFIG_LEGACY_IDLE_SECONDS", "")
 config = {
     "version": 1,
     "backend": backend,
-    "idleSeconds": old.get("idleSeconds", int(legacy_idle) if legacy_idle else 900),
+    "idleSeconds": old.get("idleSeconds", int(legacy_idle) if legacy_idle else 3600),
 }
 # Keep inactive provider settings so switching back does not discard a
 # deliberately configured model, prompt, or terms path. Only the selected

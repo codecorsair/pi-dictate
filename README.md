@@ -144,7 +144,7 @@ The service reads host-owned configuration at process startup. A representative 
 {
   "version": 1,
   "backend": "openai",
-  "idleSeconds": 900,
+  "idleSeconds": 3600,
   "local": {
     "adapter": "nemo-parakeet",
     "modelPath": "~/.local/share/pi-dictate/models/parakeet.nemo",
@@ -211,7 +211,7 @@ Local mode uses NVIDIA's `parakeet-tdt-0.6b-v3` through NeMo. The model archive 
 
 See [`../../docs/dictate/parakeet-attribution.md`](../../docs/dictate/parakeet-attribution.md) for the pinned revision, SHA-256, CC BY 4.0 model terms, NeMo Apache 2.0 terms, and source links. The repository does not redistribute model weights.
 
-The service remains warm for the configured idle period, 15 minutes by default, while no recording, inference, preparation worker, or protocol activity is active. Idle exit releases local model/GPU resources. A later socket connection activates a fresh service.
+The service remains warm for the configured idle period, one hour by default, while no recording, inference, preparation worker, or protocol activity is active. Explicit idle settings survive upgrades. Idle exit releases local model/GPU resources. A later socket connection activates a fresh service.
 
 ## Service operations and troubleshooting
 
