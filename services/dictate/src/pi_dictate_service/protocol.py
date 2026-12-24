@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import base64
+from dataclasses import dataclass, field
 import json
 from typing import Any, Mapping
 
@@ -11,6 +12,8 @@ MAX_FRAME_BYTES = 64 * 1024
 MAX_TRANSCRIPT_BYTES = 32 * 1024
 MAX_ERROR_DETAIL_BYTES = 2 * 1024
 MAX_ID_BYTES = 128
+MAX_INPUT_PCM_FRAME_BYTES = 24 * 1024
+MAX_INPUT_SECONDS = 60
 
 
 class ProtocolError(ValueError):
@@ -39,12 +42,16 @@ class Request:
     type: str
     request_id: str
     generation_id: str | None = None
+    pcm: str | None = field(default=None, repr=False)
 
 
 _REQUEST_FIELDS = {
     "hello": frozenset({"version", "type", "requestId"}),
+    "hello_input": frozenset({"version", "type", "requestId"}),
     "ping": frozenset({"version", "type", "requestId"}),
     "start": frozenset({"version", "type", "requestId", "generationId"}),
+    "start_input": frozenset({"version", "type", "requestId", "generationId"}),
+    "audio": frozenset({"version", "type", "requestId", "generationId", "pcm"}),
     "stop": frozenset({"version", "type", "requestId", "generationId"}),
     "cancel": frozenset({"version", "type", "requestId", "generationId"}),
 }
@@ -109,6 +116,7 @@ def parse_request(frame: Mapping[str, Any]) -> Request:
             "invalid_request",
             f"{request_type} requires exactly: {', '.join(sorted(expected_fields))}",
             request_id=request_id,
+            generation_id=(_safe_id(frame.get("generationId")) or None) if request_type == "audio" else None,
         )
 
     request_id = _validate_id(request_id_value, "requestId")
@@ -116,7 +124,27 @@ def parse_request(frame: Mapping[str, Any]) -> Request:
     if "generationId" in expected_fields:
         generation_id = _validate_id(frame.get("generationId"), "generationId")
 
-    return Request(version, request_type, request_id, generation_id)
+    pcm = frame.get("pcm") if request_type == "audio" else None
+    if request_type == "audio" and not isinstance(pcm, str):
+        raise ProtocolError(
+            "invalid_request", "pcm must be a string", request_id=request_id, generation_id=generation_id
+        )
+    return Request(version, request_type, request_id, generation_id, pcm)
+
+
+def decode_input_pcm(pcm: str | None) -> bytes:
+    """Decode one nonempty, canonical RFC 4648 PCM16 frame, without echoing audio."""
+    if not pcm or len(pcm) > ((MAX_INPUT_PCM_FRAME_BYTES + 2) // 3) * 4:
+        raise ValueError("PCM frame is empty or exceeds the audio frame limit")
+    try:
+        raw = base64.b64decode(pcm, validate=True)
+    except ValueError:
+        raise ValueError("PCM must be standard base64") from None
+    if not raw or len(raw) % 2 or len(raw) > MAX_INPUT_PCM_FRAME_BYTES:
+        raise ValueError("PCM frame must contain complete samples within the audio frame limit")
+    if base64.b64encode(raw).decode("ascii") != pcm:
+        raise ValueError("PCM must be canonical base64")
+    return raw
 
 
 class FrameDecoder:

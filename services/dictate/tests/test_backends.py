@@ -298,6 +298,84 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderError, "full"):
             queue.put(b"3")
 
+    def test_cloud_upload_drains_bounded_queue_before_finalizing(self) -> None:
+        key, terms, temporary = self.make_files()
+        self.addCleanup(temporary.cleanup)
+        clip = bytearray(bytes(range(256)) * 97)
+        queue_bytes = 4096
+
+        for provider in ("openai", "meta"):
+            with self.subTest(provider=provider):
+                if provider == "openai":
+                    setup, finals = fixture_events(provider)[:2], fixture_events(provider)[2:]
+                    marker = "input_audio_buffer.commit"
+                else:
+                    setup = [(FIXTURE_ROOT / "meta" / "session_ack.json").read_text().strip()]
+                    finals = fixture_events(provider)
+                    marker = "endStream"
+
+                class UploadTransport(PersistentTransport):
+                    def send(self, value):
+                        super().send(value)
+                        if isinstance(value, str) and json.loads(value).get("type") == marker:
+                            self.events.extend(finals)
+
+                transport = UploadTransport(setup)
+                options = dict(
+                    transport_factory=lambda *_args, **_kwargs: transport,
+                    timeout=2, max_queue_bytes=queue_bytes, max_queue_chunks=1,
+                )
+                if provider == "openai":
+                    backend = OpenAIBackend(OpenAIConfig("gpt-live-transcribe", key, terms), **options)
+                else:
+                    backend = MetaBackend(MetaConfig("muse-voice-transcribe-1.0", key, terms), **options)
+                turn = backend.start_turn()
+                self.addCleanup(turn.cancel)
+                self.assertGreater(len(clip), queue_bytes * 4)
+                self.assertEqual(turn.finish_uploaded_pcm(clip), "final fixture transcript")
+                self.assertEqual(json.loads(transport.sent[-1])["type"], marker)
+                audio = transport.sent[1:-1]
+                if provider == "openai":
+                    audio = [base64.b64decode(json.loads(message)["audio"]) for message in audio]
+                self.assertEqual(b"".join(audio), clip)
+
+    def test_cancelling_a_backpressured_upload_never_commits(self) -> None:
+        key, terms, temporary = self.make_files()
+        self.addCleanup(temporary.cleanup)
+        upload_started = threading.Event()
+
+        class StalledTransport(PersistentTransport):
+            def send(self, value):
+                super().send(value)
+                if json.loads(value).get("type") == "input_audio_buffer.append":
+                    upload_started.set()
+                    if not self.close_requested.wait(2):
+                        raise TimeoutError
+
+        transport = StalledTransport(fixture_events("openai")[:2])
+        turn = OpenAIBackend(
+            OpenAIConfig("gpt-live-transcribe", key, terms),
+            transport_factory=lambda *_args, **_kwargs: transport,
+            timeout=2, max_queue_bytes=4096, max_queue_chunks=1,
+        ).start_turn()
+        self.addCleanup(turn.cancel)
+        errors = []
+
+        def upload():
+            try:
+                turn.finish_uploaded_pcm(bytearray(48_000))
+            except ProviderError as error:
+                errors.append(error.code)
+
+        worker = threading.Thread(target=upload, daemon=True)
+        worker.start()
+        self.assertTrue(upload_started.wait(1))
+        turn.cancel()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, ["cancelled"])
+        self.assertNotIn("input_audio_buffer.commit", [json.loads(value).get("type") for value in transport.sent])
+
     def test_cancel_before_prepare_worker_runs_prevents_connection(self) -> None:
         key, terms, temporary = self.make_files()
         self.addCleanup(temporary.cleanup)

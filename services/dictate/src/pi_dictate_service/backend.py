@@ -241,6 +241,7 @@ class QueuedCloudTurn:
             raise ValueError("cloud PCM backlog must not exceed five seconds")
         self._transport = transport
         self._timeout = timeout
+        self._upload_chunk_bytes = min(4096, max_queue_bytes) & ~1
         self._queue = PcmQueue(max_bytes=max_queue_bytes, max_chunks=max_queue_chunks)
         self._provider_events: Queue[tuple[dict[str, Any], int]] = Queue(maxsize=MAX_PROVIDER_EVENT_QUEUE_ITEMS)
         self._provider_event_bytes = 0
@@ -277,6 +278,37 @@ class QueuedCloudTurn:
             self._queue.put(chunk)
         except ProviderError as error:
             raise ProviderError(f"{self._provider_prefix}_{error.code}", error.detail) from error
+
+    def finish_uploaded_pcm(self, pcm: bytearray) -> str:
+        """Feed the bounded broker upload from its worker, not the socket loop.
+
+        The existing sender paces the PCM. Unlike live recorder drain, this
+        producer can wait for queue space instead of failing on a burst.
+        """
+        chunk_bytes = self._upload_chunk_bytes
+        if not chunk_bytes:
+            raise ProviderError(self._provider_prefix + "_queue_invalid", "provider queue cannot hold a PCM sample")
+        deadline = time.monotonic() + len(pcm) / (self.sample_rate_hz * 2) + self._timeout
+        for offset in range(0, len(pcm), chunk_bytes):
+            chunk = bytes(pcm[offset : offset + chunk_bytes])
+            while not self._cancel_event.is_set():
+                failure = self.poll_error()
+                if failure is not None:
+                    raise failure
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProviderError(self._provider_prefix + "_timeout", "provider audio upload timed out")
+                try:
+                    self.enqueue_pcm(chunk)
+                except ProviderError as error:
+                    if error.code != self._provider_prefix + "_queue_overflow":
+                        raise
+                    self._cancel_event.wait(min(0.01, remaining))
+                else:
+                    break
+            if self._cancel_event.is_set():
+                raise self.poll_error() or ProviderError("cancelled", "provider turn was cancelled")
+        return self.finish()
 
     def close_input(self) -> None:
         """Signal EOF after the recorder has drained stdout to EOF."""

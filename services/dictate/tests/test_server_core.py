@@ -1,3 +1,4 @@
+import base64
 from concurrent.futures import Future
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -8,15 +9,23 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from pi_dictate_service.backend import LocalNemoBackend
 from pi_dictate_service.protocol import (
     MAX_FRAME_BYTES,
+    MAX_INPUT_PCM_FRAME_BYTES,
+    MAX_INPUT_SECONDS,
     MAX_TRANSCRIPT_BYTES,
     PROTOCOL_VERSION,
     encode_frame,
     parse_request,
 )
 from pi_dictate_service.recorder import Capture, RecorderError
-from pi_dictate_service.server import DictateServiceCore, Outbound, serve
+from pi_dictate_service.server import (
+    INPUT_RECEIVING_TIMEOUT_SECONDS,
+    DictateServiceCore,
+    Outbound,
+    serve,
+)
 
 
 class Clock:
@@ -334,6 +343,128 @@ class HandshakeAndOwnershipTests(CoreTestCase):
 
         stopping = self.request("a", "stop", "x3", "g1")
         self.assertEqual(stopping[0]["state"], "stopping")
+
+
+class InputUploadTests(CoreTestCase):
+    def upload_request(self, request_type, request_id, generation_id="g", *, client="a", **fields):
+        frame = {"version": 2, "type": request_type, "requestId": request_id, **fields}
+        if generation_id is not None:
+            frame["generationId"] = generation_id
+        self.core.handle_request(client, parse_request(frame))
+        return self.frames(self.core.drain_events(), client)
+
+    def begin_upload(self, expected_rate=16_000):
+        pong = self.upload_request("hello_input", "h", None)[0]
+        self.assertEqual((pong["type"], pong["sampleRate"]), ("pong", expected_rate))
+        receiving = self.upload_request("start_input", "start")[0]
+        self.assertEqual((receiving["state"], receiving["requestId"]), ("receiving", "start"))
+        self.assertEqual(self.executor.pending, [])
+        self.assertEqual(self.recorders.instances, [])
+
+    def test_upload_reserves_global_owner_and_defers_local_prepare_until_stop(self):
+        self.assertEqual(self.upload_request("start_input", "before-hello")[0]["code"], "hello_required")
+        self.core = DictateServiceCore(
+            backend=LocalNemoBackend(self.model), recorder_factory=self.recorders, executor=self.executor
+        )
+        self.begin_upload()
+        self.assertFalse(self.model.loaded)
+        terminal_pong = self.request("b", "hello", "terminal")[0]
+        self.assertNotIn("sampleRate", terminal_pong)
+        self.assertNotIn("busy", terminal_pong)
+        self.assertTrue(self.request("b", "ping", "ping")[0]["busy"])
+        self.assertEqual(self.request("b", "start", "terminal-start", "other")[0]["code"], "busy")
+        self.assertEqual(self.upload_request("audio", "other", client="b", pcm="AAA=")[0]["code"], "not_owner")
+        self.assertEqual(self.upload_request("audio", "stale", "old", pcm="AAA=")[0]["code"], "generation_mismatch")
+        self.assertEqual(self.upload_request("audio", "a1", pcm="AIA="), [])
+        self.assertEqual(self.upload_request("audio", "a2", pcm="AEA="), [])
+        self.assertFalse(self.model.loaded)
+        loading = self.upload_request("stop", "stop")[0]
+        self.assertEqual((loading["state"], loading["requestId"]), ("loading", "stop"))
+        self.executor.run_next()
+        self.core.poll()
+        transcribing = self.frames(self.core.drain_events())[0]
+        self.assertEqual((transcribing["state"], transcribing["requestId"]), ("transcribing", "stop"))
+        self.executor.run_next()
+        self.core.poll()
+        result, idle = self.frames(self.core.drain_events())
+        self.assertEqual((result["type"], result["requestId"], result["transcript"]), ("result", "stop", self.model.transcript))
+        self.assertEqual(idle["state"], "idle")
+        self.assertEqual(list(self.model.samples), [-1.0, 0.5])
+        self.assertEqual(self.recorders.instances, [])
+
+    def test_invalid_pcm_discards_entire_upload_without_preparing(self):
+        too_large = base64.b64encode(b"\0" * (MAX_INPUT_PCM_FRAME_BYTES + 2)).decode()
+        for invalid in ("", "YQ==", "AP8=\n", "AP9=", "AP8", "_-4=", "éAA=", too_large):
+            with self.subTest(pcm=invalid[:10]):
+                self.begin_upload()
+                self.assertEqual(self.upload_request("audio", "valid", pcm="AAA="), [])
+                error, idle = self.upload_request("audio", "broken", pcm=invalid)
+                self.assertEqual((error["code"], error["requestId"], error["generationId"]), ("invalid_audio", "broken", "g"))
+                self.assertEqual(idle["state"], "idle")
+                self.assertEqual(self.upload_request("stop", "stop")[0]["code"], "invalid_state")
+                self.assertEqual(self.executor.pending, [])
+
+    def test_empty_stop_is_terminal_without_backend_work(self):
+        self.begin_upload()
+        self.assertEqual(self.upload_request("stop", "stop")[0]["code"], "invalid_audio")
+        self.assertIsNone(self.core.active_generation_id)
+        self.assertEqual(self.executor.pending, [])
+
+    def test_duration_limit_uses_negotiated_rate_and_rejects_first_extra_sample(self):
+        backend = FakeBackend(StreamingTurn([]))
+        backend.sample_rate_hz = 24_000
+        self.core = DictateServiceCore(backend=backend, executor=self.executor)
+        self.begin_upload(24_000)
+        bound = MAX_INPUT_SECONDS * 24_000 * 2
+        full_frames, tail = divmod(bound, MAX_INPUT_PCM_FRAME_BYTES)
+        pcm = base64.b64encode(b"\0" * MAX_INPUT_PCM_FRAME_BYTES).decode()
+        for frame in range(full_frames):
+            self.assertEqual(self.upload_request("audio", f"frame-{frame}", pcm=pcm), [])
+        self.assertEqual(self.upload_request("audio", "tail", pcm=base64.b64encode(b"\0" * tail).decode()), [])
+        self.assertEqual(self.upload_request("audio", "overflow", pcm="AAA=")[0]["code"], "duration_limit")
+        self.assertIsNone(self.core.active_generation_id)
+        self.assertEqual(self.executor.pending, [])
+
+    def test_timeout_releases_owner_even_if_audio_keeps_arriving(self):
+        self.begin_upload()
+        self.clock.advance(INPUT_RECEIVING_TIMEOUT_SECONDS - 0.1)
+        self.assertEqual(self.upload_request("audio", "last", pcm="AAA="), [])
+        self.clock.advance(0.2)
+        self.core.poll()
+        error, idle = self.frames(self.core.drain_events())
+        self.assertEqual((error["code"], error["requestId"], idle["state"]), ("upload_timeout", "start", "idle"))
+        self.assertIsNone(self.core.active_generation_id)
+        self.assertEqual(self.executor.pending, [])
+
+    def test_cancel_or_disconnect_before_stop_does_not_invoke_backend(self):
+        self.begin_upload()
+        self.upload_request("audio", "first", pcm="AAA=")
+        self.assertEqual(self.upload_request("cancel", "cancel")[0]["type"], "cancelled")
+        self.assertIsNone(self.core.active_generation_id)
+        self.begin_upload()
+        self.upload_request("audio", "first", pcm="AAA=")
+        self.core.disconnect("a")
+        self.assertIsNone(self.core.active_generation_id)
+        self.assertEqual(self.executor.pending, [])
+
+    def test_cancel_or_disconnect_after_stop_suppresses_a_completed_worker(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                self.begin_upload()
+                self.upload_request("audio", "chunk", pcm="AAA=")
+                self.upload_request("stop", "stop")
+                if not self.model.loaded:
+                    self.executor.run_next()
+                    self.core.poll()
+                    self.core.drain_events()
+                self.executor.run_next()
+                if disconnect:
+                    self.core.disconnect("a")
+                else:
+                    self.assertEqual(self.upload_request("cancel", "tombstone")[0]["type"], "cancelled")
+                self.core.poll()
+                self.assertEqual(self.core.drain_events(), [])
+                self.assertIsNone(self.core.active_generation_id)
 
 
 class CancellationTests(CoreTestCase):
@@ -867,6 +998,9 @@ class _FakeLoopCore:
 
     def accepted(self, client_id: str) -> None:
         self.accepted_client = client_id
+
+    def reject_upload_protocol_error(self, _client_id: str, _error: object) -> bool:
+        return False
 
     def disconnect(self, _client_id: str) -> None:
         return None

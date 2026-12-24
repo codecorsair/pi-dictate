@@ -82,6 +82,36 @@ class UnixLoopTests(unittest.TestCase):
             self.assertEqual(pong["requestId"], "ping")
             self.assertEqual(pong["service"], "pi-dictate")
 
+    def test_input_audio_and_stop_can_be_pipelined_without_acknowledgements(self) -> None:
+        hello = b'{"version":2,"type":"hello_input","requestId":"hello"}\n'
+        start = b'{"version":2,"type":"start_input","requestId":"start","generationId":"g"}\n'
+        audio = b'{"version":2,"type":"audio","requestId":"audio","generationId":"g","pcm":"AAA="}\n'
+        stop = b'{"version":2,"type":"stop","requestId":"stop","generationId":"g"}\n'
+        with self.connect() as client, client.makefile("rb") as incoming:
+            client.sendall(hello + start)
+            self.assertEqual(json.loads(incoming.readline())["sampleRate"], 16_000)
+            self.assertEqual(json.loads(incoming.readline())["state"], "receiving")
+            client.sendall(audio + audio + stop)
+            events = [json.loads(incoming.readline()) for _ in range(3)]
+            self.assertEqual([event["type"] for event in events], ["state", "result", "state"])
+            self.assertEqual([event["requestId"] for event in events], ["stop"] * 3)
+
+    def test_bad_schema_cannot_drop_a_pipelined_audio_frame_and_allow_partial_result(self) -> None:
+        hello = b'{"version":2,"type":"hello_input","requestId":"hello"}\n'
+        start = b'{"version":2,"type":"start_input","requestId":"start","generationId":"g"}\n'
+        valid = b'{"version":2,"type":"audio","requestId":"valid","generationId":"g","pcm":"AAA="}\n'
+        invalid = b'{"version":2,"type":"audio","requestId":"bad","generationId":"g"}\n'
+        stop = b'{"version":2,"type":"stop","requestId":"stop","generationId":"g"}\n'
+        with self.connect() as client, client.makefile("rb") as incoming:
+            client.sendall(hello + start + valid + invalid)
+            self.assertEqual(json.loads(incoming.readline())["type"], "pong")
+            self.assertEqual(json.loads(incoming.readline())["state"], "receiving")
+            error = json.loads(incoming.readline())
+            self.assertEqual((error["requestId"], error["code"]), ("bad", "invalid_request"))
+            self.assertEqual(json.loads(incoming.readline())["state"], "idle")
+            client.sendall(stop)
+            self.assertEqual(json.loads(incoming.readline())["code"], "invalid_state")
+
     def test_valid_state_error_keeps_open_but_malformed_frame_errors_once_then_closes(self) -> None:
         with self.connect() as client:
             client.sendall(b'{"version":2,"type":"hello","requestId":"hello"}\n')

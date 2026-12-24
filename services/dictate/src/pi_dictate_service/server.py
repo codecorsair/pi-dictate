@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from concurrent.futures import Executor, Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 from queue import Empty, Queue, SimpleQueue
@@ -20,11 +20,13 @@ from .config import ConfigError, load_config
 from .model import NemoParakeetModel, TranscriptionModel
 from .protocol import (
     MAX_FRAME_BYTES,
+    MAX_INPUT_SECONDS,
     MAX_TRANSCRIPT_BYTES,
     PROTOCOL_VERSION,
     FrameDecoder,
     ProtocolError,
     Request,
+    decode_input_pcm,
     encode_frame,
     error_event,
     parse_request,
@@ -35,6 +37,7 @@ DEFAULT_IDLE_SECONDS = 15 * 60
 MAX_CLIENT_CONNECTIONS = 16
 MAX_CONNECTION_OUTPUT_BYTES = MAX_FRAME_BYTES
 LEVEL_EVENT_INTERVAL_SECONDS = 0.1
+INPUT_RECEIVING_TIMEOUT_SECONDS = 30.0
 
 
 def _looks_like_turn(value: object) -> bool:
@@ -67,6 +70,18 @@ class Outbound:
 
 
 @dataclass
+class _Upload:
+    sample_rate_hz: int
+    deadline: float
+    pcm: bytearray = field(default_factory=bytearray, repr=False)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+    def discard(self) -> None:
+        self.cancelled.set()
+        self.pcm.clear()
+
+
+@dataclass
 class _Generation:
     owner: str
     generation_id: str
@@ -80,6 +95,7 @@ class _Generation:
     cleanup_pending: bool = False
     cleanup_notify_idle: bool = False
     last_level_event_at: float | None = None
+    upload: _Upload | None = None
 
 
 @dataclass(frozen=True)
@@ -129,14 +145,19 @@ class _DaemonExecutor(Executor):
             if work is None:
                 return
             future, fn, args, kwargs = work
-            if not future.set_running_or_notify_cancel():
-                continue
             try:
-                result = fn(*args, **kwargs)
-            except BaseException as error:
-                future.set_exception(error)
-            else:
-                future.set_result(result)
+                if future.set_running_or_notify_cancel():
+                    try:
+                        result = fn(*args, **kwargs)
+                    except BaseException as error:
+                        future.set_exception(error)
+                    else:
+                        future.set_result(result)
+                        del result
+            finally:
+                # Work arguments and failure tracebacks can own audio buffers.
+                # Do not leave the last completed job referenced while idle.
+                del work, future, fn, args, kwargs
 
 
 class DictateServiceCore:
@@ -197,19 +218,20 @@ class DictateServiceCore:
         self._last_activity = self._clock()
         self._clients.setdefault(client_id, False)
 
-        if request.type == "hello":
+        self._expire_upload()
+        if request.type in ("hello", "hello_input"):
             self._clients[client_id] = True
-            self._emit(
-                client_id,
-                {
-                    "version": PROTOCOL_VERSION,
-                    "type": "pong",
-                    "requestId": request.request_id,
-                    "service": "pi-dictate",
-                    "ready": self._ready(),
-                    **self._diagnostics(),
-                },
-            )
+            pong: dict[str, object] = {
+                "version": PROTOCOL_VERSION,
+                "type": "pong",
+                "requestId": request.request_id,
+                "service": "pi-dictate",
+                "ready": self._ready(),
+                **self._diagnostics(),
+            }
+            if request.type == "hello_input":
+                pong.update(busy=self._active is not None, sampleRate=self._sample_rate())
+            self._emit(client_id, pong)
             return
 
         if not self._clients[client_id]:
@@ -229,8 +251,10 @@ class DictateServiceCore:
                     **self._diagnostics(),
                 },
             )
-        elif request.type == "start":
+        elif request.type in ("start", "start_input"):
             self._start(client_id, request)
+        elif request.type == "audio":
+            self._audio(client_id, request)
         elif request.type == "stop":
             self._stop(client_id, request)
         elif request.type == "cancel":
@@ -245,6 +269,7 @@ class DictateServiceCore:
                 break
             self._apply_completion(completion)
 
+        self._expire_upload()
         active = self._active
         if active and active.cleanup_pending and self._worker_kind is None:
             if active.recorder is not None and not _recorder_cleanup_complete(active.recorder):
@@ -285,12 +310,25 @@ class DictateServiceCore:
         events, self._events = self._events, []
         return events
 
+    def reject_upload_protocol_error(self, client_id: str, error: ProtocolError) -> bool:
+        """Fail closed if malformed input could have removed an unacknowledged audio frame."""
+        active = self._active
+        if active is None or active.owner != client_id or active.upload is None:
+            return False
+        if error.close_connection:
+            self.disconnect(client_id)
+            return False
+        self._emit(client_id, error_event(error))
+        active.failure_reported = True
+        self._abort_active(active)
+        return True
+
     def disconnect(self, client_id: str) -> None:
         self._clients.pop(client_id, None)
         active = self._active
         if active is None or active.owner != client_id:
             return
-        active.tombstoned = True
+        self._tombstone(active)
         self._cancel_preparation(active)
         if active.turn is not None:
             self._cancel_turn(active)
@@ -309,6 +347,7 @@ class DictateServiceCore:
     def close(self) -> None:
         active = self._active
         if active:
+            self._tombstone(active)
             self._cancel_preparation(active)
             if active.turn is not None:
                 self._cancel_turn(active)
@@ -340,6 +379,46 @@ class DictateServiceCore:
             return
         active = _Generation(client_id, request.generation_id, request.request_id, "loading")
         self._active = active
+        if request.type == "start_input":
+            active.upload = _Upload(self._sample_rate(), self._clock() + INPUT_RECEIVING_TIMEOUT_SECONDS)
+            self._state(active, "receiving")
+        else:
+            self._prepare(active)
+
+    def _sample_rate(self) -> int:
+        return self._backend.sample_rate_hz if self._backend is not None else 16_000
+
+    def _expire_upload(self) -> None:
+        active = self._active
+        if (
+            active is not None and active.state == "receiving" and active.upload is not None
+            and self._clock() >= active.upload.deadline
+        ):
+            self._async_error(active, "upload_timeout", "input upload did not finish before the receiving deadline")
+            active.failure_reported = True
+            self._abort_active(active)
+
+    def _audio(self, client_id: str, request: Request) -> None:
+        active = self._owned_generation(client_id, request)
+        if active is None:
+            return
+        upload = active.upload
+        if active.state != "receiving" or upload is None or active.tombstoned:
+            self._request_error(client_id, request, "invalid_state", f"cannot upload audio while {active.state}")
+            return
+        try:
+            pcm = decode_input_pcm(request.pcm)
+        except ValueError as error:
+            self._request_error(client_id, request, "invalid_audio", str(error))
+        else:
+            if len(upload.pcm) + len(pcm) <= MAX_INPUT_SECONDS * upload.sample_rate_hz * 2:
+                upload.pcm.extend(pcm)
+                return
+            self._request_error(client_id, request, "duration_limit", "input audio exceeds 60 seconds")
+        active.failure_reported = True
+        self._abort_active(active)
+
+    def _prepare(self, active: _Generation) -> None:
         if self._backend is not None:
             begin_prepare = getattr(self._backend, "begin_prepare", None)
             if callable(begin_prepare):
@@ -352,7 +431,43 @@ class DictateServiceCore:
             self._state(active, "loading")
             self._submit("load", active, self._model.load)
             return
-        self._begin_recording(active)
+        self._begin_prepared_generation(active)
+
+    def _begin_prepared_generation(self, active: _Generation, turn: TranscriptionTurn | None = None) -> None:
+        upload = active.upload
+        if upload is None:
+            self._begin_recording(active, turn)
+            return
+        active.turn = turn
+        if turn is not None and getattr(turn, "sample_rate_hz", None) != upload.sample_rate_hz:
+            self._async_error(active, "backend_failure", "backend audio rate does not match negotiated input rate")
+            active.failure_reported = True
+            self._abort_active(active)
+            return
+        pcm, upload.pcm = upload.pcm, bytearray()
+        self._state(active, "transcribing")
+        self._submit("infer", active, self._finish_upload, upload, pcm, turn)
+
+    def _finish_upload(
+        self, upload: _Upload, pcm: bytearray, turn: TranscriptionTurn | None
+    ) -> str:
+        try:
+            if upload.cancelled.is_set():
+                raise ProviderError("cancelled", "input upload was cancelled")
+            if turn is not None:
+                if turn.retain_pcm:
+                    return turn.finish(Capture(bytes(pcm), 0, None, b"", upload.sample_rate_hz))
+                finish_uploaded_pcm = getattr(turn, "finish_uploaded_pcm", None)
+                if not callable(finish_uploaded_pcm):
+                    raise ProviderError("backend_failure", "backend cannot accept uploaded audio")
+                return finish_uploaded_pcm(pcm)
+            assert self._model is not None
+            samples = pcm_s16le_to_floats(pcm)
+            if upload.cancelled.is_set():
+                raise ProviderError("cancelled", "input upload was cancelled")
+            return self._model.transcribe(samples)
+        finally:
+            pcm.clear()
 
     def _begin_recording(self, active: _Generation, turn: TranscriptionTurn | None = None) -> None:
         if active.tombstoned:
@@ -433,6 +548,15 @@ class DictateServiceCore:
         active = self._owned_generation(client_id, request)
         if active is None:
             return
+        if active.state == "receiving" and active.upload is not None and not active.tombstoned:
+            active.request_id = request.request_id
+            if not active.upload.pcm:
+                self._async_error(active, "invalid_audio", "input audio is empty")
+                active.failure_reported = True
+                self._abort_active(active)
+            else:
+                self._prepare(active)
+            return
         if active.state != "listening" or active.recorder is None:
             self._request_error(client_id, request, "invalid_state", f"cannot stop while {active.state}")
             return
@@ -460,7 +584,7 @@ class DictateServiceCore:
         if active.tombstoned:
             self._request_error(client_id, request, "invalid_state", "generation is already cancelled")
             return
-        active.tombstoned = True
+        self._tombstone(active)
         active.request_id = request.request_id
         # Emit the delivery tombstone before potentially blocking provider or
         # recorder cleanup. The client must learn cancellation promptly while
@@ -503,9 +627,15 @@ class DictateServiceCore:
         except Exception:
             pass
 
+    @staticmethod
+    def _tombstone(active: _Generation) -> None:
+        active.tombstoned = True
+        if active.upload is not None:
+            active.upload.discard()
+
     def _abort_active(self, active: _Generation) -> None:
         """Tombstone a failed generation and always reap recorder/provider work."""
-        active.tombstoned = True
+        self._tombstone(active)
         self._cancel_preparation(active)
         if active.turn is not None:
             self._cancel_turn(active)
@@ -590,7 +720,8 @@ class DictateServiceCore:
         except BaseException as error:
             if not active.tombstoned and not active.failure_reported:
                 code = "model_failure" if completion.kind in ("load", "prepare", "infer") else "recorder_failure"
-                self._async_error(active, code, str(error))
+                detail = "input transcription failed" if active.upload is not None else str(error)
+                self._async_error(active, code, detail)
             active.failure_reported = True
             self._abort_active(active)
             return
@@ -605,7 +736,7 @@ class DictateServiceCore:
                         pass
                 self._finish_generation(active, notify_idle=False)
             elif _looks_like_turn(result):
-                self._begin_recording(active, result)
+                self._begin_prepared_generation(active, result)
             else:
                 self._async_error(active, "backend_failure", "backend returned an invalid transcription turn")
                 active.failure_reported = True
@@ -615,7 +746,7 @@ class DictateServiceCore:
             if active.tombstoned:
                 self._finish_generation(active, notify_idle=False)
             else:
-                self._begin_recording(active)
+                self._begin_prepared_generation(active)
         elif completion.kind == "stop":
             if active.tombstoned:
                 self._abort_active(active)
@@ -868,6 +999,8 @@ def serve(listener: socket.socket, core: DictateServiceCore) -> None:
                             for frame in connection.decoder.feed(data):
                                 core.handle_request(client_id, parse_request(frame))
                         except ProtocolError as error:
+                            if core.reject_upload_protocol_error(client_id, error):
+                                continue
                             if _queue_connection_frame(
                                 selector,
                                 connections,
