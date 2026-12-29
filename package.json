@@ -1,22 +1,22 @@
 {
   "name": "@jbcode/pi-dictate",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Pi extension for local Linux voice dictation through a Unix socket service.",
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22.19.0" },
   "keywords": ["pi-package", "pi-extension", "dictation"],
-  "files": ["index.ts", "README.md", "LICENSE"],
+  "files": ["index.ts", "README.md", "LICENSE", "media", "services/dictate", "systemd/user", "docs/protocol.md"],
   "pi": { "extensions": ["./index.ts"] },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "catalog:pi-peer"
   },
   "publishConfig": {
-    "registry": "https://git.jb.codes/api/packages/jb/npm/"
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
   },
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@git.jb.codes:7722/jb/harness-tools.git",
-    "directory": "extensions/dictate"
+    "url": "git+https://github.com/codecorsair/pi-extension-releases.git"
   }
 }

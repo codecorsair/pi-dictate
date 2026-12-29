@@ -1,8 +1,35 @@
 # Pi Dictate
 
-Pi Dictate is a Linux-only push-to-dictate extension for Pi and OMP. The extension has no microphone, model, GPU, cloud, or credential access. It is a bounded JSON client for the host-owned `pi-dictate-service` Unix socket and pastes one finalized result into the main editor.
+Pi Dictate adds push-to-dictate to the Pi terminal on Linux. Press **Alt+V** to speak, then **Alt+V** again to transcribe. The finalized text goes into your draft; it is never submitted automatically. **Alt+N** discards a recording.
 
-The configured backend is local by default. Cloud backends are opt-in because their audio leaves the host and may incur provider charges.
+![Pi CLI showing a dictated draft and Pi Dictate’s live listening waveform](https://cdn.jsdelivr.net/npm/@jbcode/pi-dictate@0.4.0/media/pi-dictate.png)
+
+The small Pi extension talks to a same-user Unix socket. A separate host service records and transcribes, so the extension does not need access to the microphone, GPU, or provider credentials. The service defaults to offline transcription. Cloud backends are optional and send audio to the selected provider.
+
+## Quick start: fully local on Linux
+
+You need Linux with PipeWire (`pw-record`), a systemd user session, `uv`, and an NVIDIA GPU with CUDA. The installer uses Python 3.12 and downloads the pinned model and dependencies on first install. Transcription itself is offline. Check the [full requirements](#requirements) if you want a cloud-only setup without a GPU.
+
+1. Install the host service on the machine running Pi (or Pi Roam for its Host service mode). Run these commands as that user, not root. Keep the extracted files for later checks, changes, and uninstall.
+
+   ```sh
+   work=$(mktemp -d)
+   npm pack @jbcode/pi-dictate@0.4.0 --pack-destination "$work" \
+     '--@jbcode:registry=https://registry.npmjs.org/' --registry=https://registry.npmjs.org/ --ignore-scripts
+   dist="$HOME/.local/share/pi-dictate-dist"
+   mkdir -p "$dist"
+   tar -xzf "$work/jbcode-pi-dictate-0.4.0.tgz" --strip-components=1 -C "$dist"
+   "$dist/services/dictate/install.sh" install --backend local
+   "$dist/services/dictate/install.sh" check
+   ```
+
+2. **Pi CLI:** install the extension and restart Pi (or run `/reload`). Press **Alt+V**, speak, then press **Alt+V** again. Run `/dictate-status` to check the connection. This command assumes the public npm registry is used for `@jbcode`.
+
+   ```sh
+   pi install npm:@jbcode/pi-dictate@0.4.0
+   ```
+
+   **Pi Roam:** you don't need the terminal extension. With the [Roam Dictate plugin](https://www.npmjs.com/package/@jbcode/pi-roam-dictate) installed, select **Host service** under **Settings → Things → Dictate**. Roam and the service must run on the same Linux host as the same user. Roam captures audio in the browser and sends the clip to your Roam host on Stop, where the service transcribes it locally. No speech provider or API key is needed.
 
 ## Backends
 
@@ -49,7 +76,7 @@ Keep any existing extension entries. Named OMP profiles use `~/.omp/profiles/<na
 
 ## Install and configure
 
-Run these commands from the repository root. The installer owns the installed runtime under `~/.local/share/pi-dictate/` and host configuration under `~/.config/pi-dictate/`.
+Run these commands from the extracted distribution directory (`~/.local/share/pi-dictate-dist`) or the source checkout root. The installer owns the installed runtime under `~/.local/share/pi-dictate/` and host configuration under `~/.config/pi-dictate/`.
 
 Install the default offline backend:
 
@@ -106,13 +133,13 @@ The Pi profile grants access only to the exact service socket:
 /run/user/1000/pi-dictate.sock
 ```
 
-This is a mediated microphone and transcription capability, not a health-only endpoint. Any code running under `pi-local` or a descendant profile can request a recording and receive its finalized transcript. That Pi sandbox still has no PipeWire, `/dev/snd`, CUDA, model, dictionary, provider-key, or direct provider-network access. The checked-in profile policy is intentionally unchanged and is not automatically applied to OMP; review the active sandbox policy before exposing the service socket.
+See the [host-service protocol](https://cdn.jsdelivr.net/npm/@jbcode/pi-dictate@0.4.0/docs/protocol.md) for the v2 client interface. This is a mediated microphone and transcription capability, not a health-only endpoint. Any code running under `pi-local` or a descendant profile can request a recording and receive its finalized transcript. That Pi sandbox still has no PipeWire, `/dev/snd`, CUDA, model, dictionary, provider-key, or direct provider-network access. The checked-in profile policy is intentionally unchanged and is not automatically applied to OMP; review the active sandbox policy before exposing the service socket.
 
 Restart the sandboxed Pi or OMP process after changing its profile or socket exposure. An existing nono process cannot gain a new socket capability in place.
 
 ## Controls and delivery
 
-Upgrading from `@jbcode/pi-dictate@0.1.0`? Install `npm:@jbcode/pi-dictate@0.3.0` with `pi install`, then run `/reload` or restart Pi. Start/stop is now `Alt+V` instead of `Alt+M`, including in herdr-app. Cancellation remains `Alt+N`.
+Upgrading from `@jbcode/pi-dictate@0.1.0`? Install the current package version with `pi install`, then run `/reload` or restart Pi. Start/stop is now `Alt+V` instead of `Alt+M`, including in herdr-app. Cancellation remains `Alt+N`.
 
 | Control | Action |
 | --- | --- |
