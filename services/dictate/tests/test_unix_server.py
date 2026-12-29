@@ -211,7 +211,9 @@ class ActivationTests(unittest.TestCase):
             "pi_dictate_service.server.socket.socket", return_value=listener
         ) as socket_factory:
             self.assertIs(
-                inherited_listener({"LISTEN_PID": "42", "LISTEN_FDS": "1"}),
+                inherited_listener({
+                    "LISTEN_PID": "42", "LISTEN_FDS": "1", "XDG_RUNTIME_DIR": "/run/user/1000",
+                }),
                 listener,
             )
 
