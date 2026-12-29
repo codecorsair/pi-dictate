@@ -178,8 +178,9 @@ class UnixLoopTests(unittest.TestCase):
             time.sleep(0.1)
             overflow = self.connect()
             try:
-                overflow.sendall(b'{"version":2,"type":"hello","requestId":"overflow"}\n')
+                # The refusal can arrive as a failed send, a reset or an end of stream.
                 with self.assertRaises((ConnectionResetError, BrokenPipeError)):
+                    overflow.sendall(b'{"version":2,"type":"hello","requestId":"overflow"}\n')
                     if overflow.recv(1) == b"":
                         raise ConnectionResetError
             finally:
