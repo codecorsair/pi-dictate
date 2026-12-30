@@ -59,15 +59,15 @@ Local mode additionally requires an NVIDIA GPU with a working CUDA runtime and s
 The package name remains `@jbcode/pi-dictate` and existing Pi package installation is supported. Previously installed packages do not pick up checkout changes automatically; to use this checkout's shortcut update, run either command from the repository root:
 
 ```bash
-pi -e ./extensions/dictate/index.ts
-omp -e ./extensions/dictate/index.ts
+pi -e ./index.ts
+omp -e ./index.ts
 ```
 
 OMP 18.8.3 supports the existing Pi API imports and `pi.extensions` package manifest. For persistent OMP loading, add the package directory to the `extensions` list in `~/.omp/agent/config.yml` (default profile) or `.omp/config.yml` (project):
 
 ```yaml
 extensions:
-  - /absolute/path/to/harness-tools/extensions/dictate
+  - /absolute/path/to/pi-dictate
 ```
 
 Keep any existing extension entries. Named OMP profiles use `~/.omp/profiles/<name>/agent/config.yml`; an agent-directory override changes the user config location. Restart OMP after changing extension loading. Loading the extension does not install the host service or grant sandbox socket access.
@@ -236,7 +236,7 @@ The service uses only the documented public endpoints. It does not reuse Pi's or
 
 Local mode uses NVIDIA's `parakeet-tdt-0.6b-v3` through NeMo. The model archive is about 2.4 GB, and the locked Python environment was about 5.6 GB in the Phase 0 prototype. On the tested RTX 4090, cold preparation took about 10 seconds with phrase-boost setup, warm inference was comfortably faster than real time, and peak CUDA allocation was about 5.1 GB for short clips and 6.15 GB for five minutes. The service caps a local recording at five minutes, approximately 9.6 MB of 16 kHz mono PCM16. Cloud sessions use the same five-minute Dictate cap even though provider sessions can be longer.
 
-See [`../../docs/dictate/parakeet-attribution.md`](../../docs/dictate/parakeet-attribution.md) for the pinned revision, SHA-256, CC BY 4.0 model terms, NeMo Apache 2.0 terms, and source links. The repository does not redistribute model weights.
+See [`docs/dictate/parakeet-attribution.md`](docs/dictate/parakeet-attribution.md) for the pinned revision, SHA-256, CC BY 4.0 model terms, NeMo Apache 2.0 terms, and source links. The repository does not redistribute model weights.
 
 The service remains warm for the configured idle period, one hour by default, while no recording, inference, preparation worker, or protocol activity is active. Explicit idle settings survive upgrades. Idle exit releases local model/GPU resources. A later socket connection activates a fresh service.
 
