@@ -36,7 +36,7 @@ MAX_KEYWORDS = MAX_CODING_TERMS
 MAX_PROVIDER_KEYWORDS_BYTES = 16 * 1024
 MAX_MODEL_BYTES = 128
 
-_CONFIG_FIELDS = frozenset({"version", "backend", "idleSeconds", "local", "meta", "openai"})
+_CONFIG_FIELDS = frozenset({"version", "backend", "idleSeconds", "mode", "local", "meta", "openai"})
 _LOCAL_FIELDS = frozenset({"adapter", "modelPath", "modelSha256", "termsPath", "boostAlpha"})
 _META_FIELDS = frozenset({"model", "apiKeyFile", "termsPath", "languageBias"})
 # ``delay`` is intentionally not accepted until the conflicting OpenAI
@@ -90,6 +90,7 @@ class DictateConfig:
     meta: MetaConfig | None = None
     openai: OpenAIConfig | None = None
     version: int = CONFIG_VERSION
+    mode: str = "realtime"
 
     @property
     def selected(self) -> LocalConfig | MetaConfig | OpenAIConfig:
@@ -154,17 +155,22 @@ def parse_config(value: Any, *, config_path: str | os.PathLike[str] | None = Non
     if not MIN_IDLE_SECONDS <= float(idle) <= MAX_IDLE_SECONDS:
         raise ConfigError("idleSeconds is out of bounds")
 
+    mode = value.get("mode", "realtime")
+    if mode not in ("realtime", "clip"):
+        raise ConfigError("mode must be realtime or clip")
+
     local: LocalConfig | None = None
     meta: MetaConfig | None = None
     openai: OpenAIConfig | None = None
     if backend == "local":
         section = _section(value.get("local"), "local", _LOCAL_FIELDS)
         adapter = _string(section.get("adapter"), "local.adapter")
-        if adapter != "nemo-parakeet":
+        suffix = {"nemo-parakeet": ".nemo", "tinyasr": ".tzf"}.get(adapter)
+        if suffix is None:
             raise ConfigError("unsupported local adapter")
         model_path = _path(section.get("modelPath"), "local.modelPath")
-        if model_path.suffix != ".nemo":
-            raise ConfigError("local.modelPath must name a .nemo archive")
+        if model_path.suffix != suffix:
+            raise ConfigError(f"local.modelPath must name a {suffix} model")
         model_sha = _string(section.get("modelSha256"), "local.modelSha256")
         if not _HEX_SHA256.fullmatch(model_sha):
             raise ConfigError("local.modelSha256 must be a SHA-256 digest")
@@ -225,7 +231,7 @@ def parse_config(value: Any, *, config_path: str | os.PathLike[str] | None = Non
             languages=tuple(languages),
         )
 
-    config = DictateConfig(backend, float(idle), local, meta, openai)
+    config = DictateConfig(backend, float(idle), local, meta, openai, mode=mode)
     _validate_managed_credential_path(config)
     return config
 

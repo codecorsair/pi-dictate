@@ -43,6 +43,7 @@ class Request:
     request_id: str
     generation_id: str | None = None
     pcm: str | None = field(default=None, repr=False)
+    partials: bool = False
 
 
 _REQUEST_FIELDS = {
@@ -108,6 +109,8 @@ def parse_request(frame: Mapping[str, Any]) -> Request:
 
     expected_fields = _REQUEST_FIELDS[request_type]
     try:
+        if request_type == "start" and "partials" in frame:
+            expected_fields = expected_fields | {"partials"}
         actual_fields = frozenset(frame)
     except TypeError as error:
         raise ProtocolError("invalid_request", "request contains invalid field names", request_id=request_id) from error
@@ -129,7 +132,12 @@ def parse_request(frame: Mapping[str, Any]) -> Request:
         raise ProtocolError(
             "invalid_request", "pcm must be a string", request_id=request_id, generation_id=generation_id
         )
-    return Request(version, request_type, request_id, generation_id, pcm)
+    partials = frame.get("partials", False) if request_type == "start" else False
+    if not isinstance(partials, bool):
+        raise ProtocolError(
+            "invalid_request", "partials must be a boolean", request_id=request_id, generation_id=generation_id
+        )
+    return Request(version, request_type, request_id, generation_id, pcm, partials)
 
 
 def decode_input_pcm(pcm: str | None) -> bytes:

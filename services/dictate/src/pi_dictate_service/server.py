@@ -15,7 +15,7 @@ import time
 from typing import Callable, Protocol
 
 from .audio import AudioError, pcm_s16le_to_floats
-from .backend import ProviderError, TranscriptionBackend, TranscriptionTurn, backend_from_config
+from .backend import MAX_PARTIAL_CHARS, ProviderError, TranscriptionBackend, TranscriptionTurn, backend_from_config
 from .config import DEFAULT_IDLE_SECONDS, ConfigError, load_config
 from .model import NemoParakeetModel, TranscriptionModel
 from .protocol import (
@@ -95,6 +95,8 @@ class _Generation:
     cleanup_notify_idle: bool = False
     last_level_event_at: float | None = None
     upload: _Upload | None = None
+    partials: bool = False
+    last_partial: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,7 @@ class DictateServiceCore:
         executor: Executor | None = None,
         clock: Callable[[], float] = time.monotonic,
         idle_seconds: float = DEFAULT_IDLE_SECONDS,
+        realtime: bool = False,
     ) -> None:
         if model is None and backend is None:
             raise ValueError("either model or backend is required")
@@ -183,6 +186,7 @@ class DictateServiceCore:
         self._owns_executor = executor is None
         self._clock = clock
         self._idle_seconds = idle_seconds
+        self._realtime = realtime and bool(getattr(backend, "supports_partials", True))
         self._last_activity = clock()
         self._clients: dict[str, bool] = {}
         self._active: _Generation | None = None
@@ -199,6 +203,9 @@ class DictateServiceCore:
         if self._backend is None:
             return self._model_loaded
         return bool(getattr(self._backend, "ready", False))
+
+    def _capabilities(self) -> dict[str, object]:
+        return {"realtime": True} if self._realtime else {}
 
     def _diagnostics(self) -> dict[str, str]:
         descriptor = getattr(self._backend, "descriptor", None)
@@ -227,6 +234,7 @@ class DictateServiceCore:
                 "service": "pi-dictate",
                 "ready": self._ready(),
                 **self._diagnostics(),
+                **self._capabilities(),
             }
             if request.type == "hello_input":
                 pong.update(busy=self._active is not None, sampleRate=self._sample_rate())
@@ -248,6 +256,7 @@ class DictateServiceCore:
                     "ready": self._ready(),
                     "busy": self._active is not None,
                     **self._diagnostics(),
+                    **self._capabilities(),
                 },
             )
         elif request.type in ("start", "start_input"):
@@ -304,6 +313,7 @@ class DictateServiceCore:
                 self._abort_active(active)
                 return
             self._emit_audio_level(active)
+            self._emit_partial(active)
 
     def drain_events(self) -> list[Outbound]:
         events, self._events = self._events, []
@@ -378,6 +388,7 @@ class DictateServiceCore:
             return
         active = _Generation(client_id, request.generation_id, request.request_id, "loading")
         self._active = active
+        active.partials = request.partials and self._realtime
         if request.type == "start_input":
             active.upload = _Upload(self._sample_rate(), self._clock() + INPUT_RECEIVING_TIMEOUT_SECONDS)
             self._state(active, "receiving")
@@ -423,7 +434,10 @@ class DictateServiceCore:
             if callable(begin_prepare):
                 begin_prepare()
             self._state(active, "loading")
-            self._submit("prepare", active, self._backend.start_turn)
+            start_turn = self._backend.start_turn
+            if active.partials:
+                start_turn = getattr(self._backend, "start_live_turn", start_turn)
+            self._submit("prepare", active, start_turn)
             return
         assert self._model is not None
         if not self._model_loaded:
@@ -540,6 +554,26 @@ class DictateServiceCore:
                 "requestId": active.request_id,
                 "generationId": active.generation_id,
                 "level": round(max(0.0, min(1.0, level)), 3),
+            },
+        )
+
+    def _emit_partial(self, active: _Generation) -> None:
+        partial_text = getattr(active.turn, "partial_text", None)
+        if not active.partials or not callable(partial_text):
+            return
+        # Live text is a preview, so only its recent tail travels.
+        text = partial_text()[-MAX_PARTIAL_CHARS:]
+        if not text or text == active.last_partial:
+            return
+        active.last_partial = text
+        self._emit(
+            active.owner,
+            {
+                "version": PROTOCOL_VERSION,
+                "type": "partial",
+                "requestId": active.request_id,
+                "generationId": active.generation_id,
+                "text": text,
             },
         )
 
@@ -1071,7 +1105,9 @@ def main() -> None:
             backend = backend_from_config(config)
         except (ConfigError, ValueError) as error:
             raise SystemExit(f"Invalid pi-dictate configuration: {error}") from error
-        core = DictateServiceCore(backend=backend, idle_seconds=config.idle_seconds)
+        core = DictateServiceCore(
+            backend=backend, idle_seconds=config.idle_seconds, realtime=config.mode == "realtime"
+        )
     else:
         model_path = os.environ.get("PI_DICTATE_MODEL_PATH")
         if not model_path:

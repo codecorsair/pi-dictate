@@ -18,6 +18,7 @@ MAX_PROVIDER_EVENT_QUEUE_BYTES = 512 * 1024
 MAX_PROVIDER_EVENT_QUEUE_ITEMS = 128
 MAX_PROVIDER_TEXT_BYTES = 32 * 1024
 RECEIVE_TIMEOUT = object()
+MAX_PARTIAL_CHARS = 1000
 
 
 class ProviderError(RuntimeError):
@@ -200,7 +201,7 @@ class LocalNemoBackend:
 
     def __init__(self, model: Any) -> None:
         self._model = model
-        self.descriptor = BackendDescriptor("local", "nemo-parakeet")
+        self.descriptor = BackendDescriptor("local", getattr(model, "name", "nemo-parakeet"))
 
     @property
     def ready(self) -> bool:
@@ -255,6 +256,7 @@ class QueuedCloudTurn:
         self._cancelled = False
         self._finished = False
         self._closed = False
+        self._partial = ""
         self._sent_bytes = 0
         self._stream_started_at = time.monotonic()
         self._sender = threading.Thread(target=self._send_loop, daemon=True, name="dictate-provider-send")
@@ -309,6 +311,10 @@ class QueuedCloudTurn:
             if self._cancel_event.is_set():
                 raise self.poll_error() or ProviderError("cancelled", "provider turn was cancelled")
         return self.finish()
+
+    def partial_text(self) -> str:
+        """The provider's live hypothesis; never part of the final result."""
+        return self._partial
 
     def close_input(self) -> None:
         """Signal EOF after the recorder has drained stdout to EOF."""

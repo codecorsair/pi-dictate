@@ -4,6 +4,11 @@ set -euo pipefail
 MODEL_REVISION="541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
 MODEL_SHA256="3cbdc85877e668ca7b82d0d56770eb1fac76691f55d6b97545e8d61ca588d10d"
 MODEL_FILENAME="parakeet-tdt-0.6b-v3.nemo"
+# TinyASR: the runtime is built from, and the models are taken from, one commit.
+TINYASR_REPOSITORY="https://github.com/dkaraush/tinyasr.git"
+TINYASR_REVISION="c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
+TINYASR_MODEL_SHA256="78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"
+TINYASR_VAD_SHA256="f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPOSITORY_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
@@ -19,6 +24,9 @@ DROPIN_DIR="$UNIT_DIR/pi-dictate.service.d"
 DROPIN_PATH="$DROPIN_DIR/10-pi-dictate-network.conf"
 MODEL_DIR="$INSTALL_ROOT/models/parakeet-tdt-0.6b-v3"
 MODEL_PATH="$MODEL_DIR/$MODEL_FILENAME"
+TINYASR_DIR="$INSTALL_ROOT/models/tinyasr-en-ru-uk"
+ADAPTER=""
+MODE=""
 DICTIONARY_SOURCE="$SCRIPT_DIR/coding-terms.txt"
 DICTIONARY_PATH="$INSTALL_ROOT/config/coding-terms.txt"
 DRY_RUN=false
@@ -32,14 +40,21 @@ ACTION=install
 usage() {
   cat <<'EOF'
 Usage:
-  install.sh install [--backend local|meta|openai] [--model-source PATH]
+  install.sh install [--backend local|meta|openai] [--adapter nemo-parakeet|tinyasr]
+                     [--mode realtime|clip] [--model-source PATH]
                      [--model-sha256 SHA256] [--api-key-file PATH] [--dry-run]
   install.sh configure --backend meta|openai --api-key-file PATH [--dry-run]
-  install.sh configure --backend local [--model-source PATH --model-sha256 SHA256] [--dry-run]
+  install.sh configure --backend local [--adapter nemo-parakeet|tinyasr]
+                       [--mode realtime|clip] [--model-source PATH --model-sha256 SHA256] [--dry-run]
   install.sh check
   install.sh uninstall [--purge-config] [--dry-run]
 
-The default install backend is local. A cloud key must be supplied by path;
+The default install backend is local, with the tinyasr adapter: CPU only, built
+with git and cargo. The nemo-parakeet adapter needs an NVIDIA GPU. An existing
+installation keeps its adapter unless --adapter says otherwise.
+The default mode is realtime (live text while recording); clip transcribes only
+after recording stops, which is all nemo-parakeet can do.
+A cloud key must be supplied by path;
 the key contents are never accepted as an argument. Cloud installs do not
 provision the local model or NeMo/CUDA dependencies.
 EOF
@@ -76,9 +91,12 @@ if count != 1:
 idle_match = re.search(rb"^Environment=PI_DICTATE_IDLE_SECONDS=([0-9]+)$", raw, re.MULTILINE)
 if idle_match is None or not 60 <= int(idle_match.group(1)) <= 86400:
     raise SystemExit(1)
-# Exact previous checked-in unit, allowing only its documented idle override.
-expected = "eca5297563ae5e337b0b28a036218cee6289e5bbaaec89ddda0c762bd05dfd62"
-raise SystemExit(0 if hashlib.sha256(normalized).hexdigest() == expected else 1)
+# Exact previous checked-in units, allowing only their documented idle override.
+expected = {
+    "eca5297563ae5e337b0b28a036218cee6289e5bbaaec89ddda0c762bd05dfd62",
+    "345c79165029e52b446087e780c982961e9478da74b5ac5680ac27f5231ff4ce",
+}
+raise SystemExit(0 if hashlib.sha256(normalized).hexdigest() in expected else 1)
 PY
 }
 
@@ -153,6 +171,18 @@ while (($#)); do
       (($#)) || fail '--backend requires local, meta, or openai'
       BACKEND="$1"
       valid_backend "$BACKEND" || fail "Unsupported backend: $BACKEND"
+      ;;
+    --adapter)
+      shift
+      (($#)) || fail '--adapter requires nemo-parakeet or tinyasr'
+      ADAPTER="$1"
+      [[ "$ADAPTER" == nemo-parakeet || "$ADAPTER" == tinyasr ]] || fail "Unsupported adapter: $ADAPTER"
+      ;;
+    --mode)
+      shift
+      (($#)) || fail '--mode requires realtime or clip'
+      MODE="$1"
+      [[ "$MODE" == realtime || "$MODE" == clip ]] || fail "Unsupported mode: $MODE"
       ;;
     --model-source)
       shift
@@ -237,7 +267,9 @@ finally:
 
 if not isinstance(data, dict):
     raise SystemExit("Invalid pi-dictate configuration: root must be an object")
-if set(data) - {"version", "backend", "idleSeconds", "local", "meta", "openai"}:
+if data.get("mode", "realtime") not in ("realtime", "clip"):
+    raise SystemExit("Invalid pi-dictate configuration: mode must be realtime or clip")
+if set(data) - {"version", "backend", "idleSeconds", "mode", "local", "meta", "openai"}:
     raise SystemExit("Invalid pi-dictate configuration: unknown root key")
 version = data.get("version")
 if isinstance(version, bool) or version != 1:
@@ -261,10 +293,11 @@ if set(section) - schemas[backend]:
     raise SystemExit("Invalid pi-dictate configuration: unknown selected-backend key")
 
 if backend == "local":
-    if section.get("adapter") != "nemo-parakeet":
+    suffix = {"nemo-parakeet": ".nemo", "tinyasr": ".tzf"}.get(str(section.get("adapter")))
+    if suffix is None:
         raise SystemExit("Invalid pi-dictate configuration: unsupported local adapter")
-    if not isinstance(section.get("modelPath"), str) or not section["modelPath"] or not (section["modelPath"].startswith("/") or section["modelPath"].startswith("~/")) or "\x00" in section["modelPath"] or "\n" in section["modelPath"] or "\r" in section["modelPath"] or not section["modelPath"].endswith(".nemo"):
-        raise SystemExit("Invalid pi-dictate configuration: modelPath must name an absolute .nemo archive")
+    if not isinstance(section.get("modelPath"), str) or not section["modelPath"] or not (section["modelPath"].startswith("/") or section["modelPath"].startswith("~/")) or "\x00" in section["modelPath"] or "\n" in section["modelPath"] or "\r" in section["modelPath"] or not section["modelPath"].endswith(suffix):
+        raise SystemExit(f"Invalid pi-dictate configuration: modelPath must name an absolute {suffix} model")
     if not isinstance(section.get("modelSha256"), str) or not re.fullmatch(r"[0-9a-fA-F]{64}", section["modelSha256"]):
         raise SystemExit("Invalid pi-dictate configuration: modelSha256 is required")
     if not isinstance(section.get("termsPath"), str) or not section["termsPath"] or not (section["termsPath"].startswith("/") or section["termsPath"].startswith("~/")) or "\x00" in section["termsPath"] or "\n" in section["termsPath"] or "\r" in section["termsPath"]:
@@ -356,6 +389,18 @@ finally:
         os.close(fd)
 print(value if isinstance(value, str) else "")
 PY
+}
+
+read_config_adapter() {
+  CONFIG_TO_READ="$CONFIG_PATH" python3 -c '
+import json, os
+try:
+    with open(os.environ["CONFIG_TO_READ"], "rb") as stream:
+        value = json.loads(stream.read(65537))["local"]["adapter"]
+except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+    value = ""
+print(value if value in ("nemo-parakeet", "tinyasr") else "")
+'
 }
 
 read_config_model_path() {
@@ -515,11 +560,21 @@ if path.exists():
 section = old.get(backend, {})
 if not isinstance(section, dict):
     section = {}
+adapter = os.environ.get("CONFIG_ADAPTER") or section.get("adapter", "tinyasr")
+if backend == "local" and section.get("adapter", adapter) != adapter:
+    # The model belongs to the adapter; keep only the shared settings.
+    section = {key: section[key] for key in ("termsPath", "boostAlpha") if key in section}
+default_model = (
+    "~/.local/share/pi-dictate/models/tinyasr-en-ru-uk/en-ru-uk.tzf"
+    if adapter == "tinyasr"
+    else "~/.local/share/pi-dictate/models/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3.nemo"
+)
 legacy_idle = os.environ.get("CONFIG_LEGACY_IDLE_SECONDS", "")
 config = {
     "version": 1,
     "backend": backend,
     "idleSeconds": old.get("idleSeconds", int(legacy_idle) if legacy_idle else 3600),
+    "mode": os.environ.get("CONFIG_MODE") or old.get("mode", "realtime"),
 }
 # Keep inactive provider settings so switching back does not discard a
 # deliberately configured model, prompt, or terms path. Only the selected
@@ -529,8 +584,8 @@ for inactive in ("local", "meta", "openai"):
         config[inactive] = old[inactive]
 if backend == "local":
     section = {
-        "adapter": section.get("adapter", "nemo-parakeet"),
-        "modelPath": section.get("modelPath", "~/.local/share/pi-dictate/models/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3.nemo"),
+        "adapter": adapter,
+        "modelPath": section.get("modelPath", default_model),
         "modelSha256": section.get("modelSha256", model_sha),
         "termsPath": section.get("termsPath", "~/.local/share/pi-dictate/config/coding-terms.txt"),
         "boostAlpha": section.get("boostAlpha", 1.0),
@@ -846,6 +901,11 @@ PY
     model_sha="${model_sha,,}"
     actual_sha="$(sha256sum "$model_path" | cut -d' ' -f1)"
     [[ "$actual_sha" == "$model_sha" ]] || fail "Local model checksum mismatch"
+    if [[ "$(read_config_adapter)" == tinyasr ]]; then
+      [[ -f "$(dirname -- "$model_path")/libtinyasr.so" ]] || fail "Missing TinyASR library beside: $model_path"
+      printf '%s  %s\n' "$TINYASR_VAD_SHA256" "$(dirname -- "$model_path")/silero_vad.onnx" |
+        sha256sum --check --quiet --status || fail "Missing or altered TinyASR VAD model beside: $model_path"
+    fi
   fi
   printf 'pi-dictate check: OK (%s backend, %s network)\n' "$selected" "$expected_mode"
 }
@@ -905,7 +965,25 @@ fi
   fi
 }
 valid_backend "$BACKEND" || fail "Unsupported backend: $BACKEND"
-if [[ "$BACKEND" == local && -f "$CONFIG_PATH" ]]; then
+if [[ "$BACKEND" == local ]]; then
+  configured_adapter=""
+  [[ ! -f "$CONFIG_PATH" ]] || configured_adapter="$(read_config_adapter)"
+  # A supplied archive is a NeMo archive. Without a configuration, an archive an
+  # earlier installation left at the managed path keeps that installation's model.
+  if [[ -z "$ADAPTER" && -n "$MODEL_SOURCE" ]]; then
+    ADAPTER=nemo-parakeet
+  elif [[ -z "$ADAPTER" && -z "$configured_adapter" && -f "$MODEL_PATH" ]]; then
+    ADAPTER=nemo-parakeet
+  fi
+  ADAPTER="${ADAPTER:-${configured_adapter:-tinyasr}}"
+else
+  [[ -z "$ADAPTER" ]] || fail '--adapter is only valid for the local backend'
+fi
+if [[ "$ADAPTER" == tinyasr ]]; then
+  [[ -z "$MODEL_SOURCE" ]] || fail '--model-source is not supported by the tinyasr adapter'
+  MODEL_DIR="$TINYASR_DIR"
+  MODEL_PATH="$MODEL_DIR/en-ru-uk.tzf"
+elif [[ "$BACKEND" == local && -f "$CONFIG_PATH" && "${configured_adapter:-}" == "$ADAPTER" ]]; then
   configured_model_path="$(read_config_model_path)"
   if [[ -n "$configured_model_path" ]]; then
     MODEL_PATH="$configured_model_path"
@@ -1077,15 +1155,18 @@ else
   STAGED_VENV="$INSTALL_ROOT/.venv.install.$$"
   OLD_VENV_BACKUP="$TRANSACTION_DIR/venv.previous"
 fi
+# TinyASR has no Python dependencies; its profile is still "local" (offline).
+UV_EXTRA=(--extra "$DEPENDENCY_PROFILE")
+[[ "$ADAPTER" != tinyasr ]] || UV_EXTRA=()
 run_uv_sync() {
   if $DRY_RUN; then
     printf '+ uv venv --relocatable %q\n' "$STAGED_VENV"
-    printf '+ UV_PROJECT_ENVIRONMENT=%q uv sync --frozen --no-dev --no-editable --reinstall-package pi-dictate-service --extra %q --project %q\n' \
-      "$STAGED_VENV" "$DEPENDENCY_PROFILE" "$SCRIPT_DIR"
+    printf '+ UV_PROJECT_ENVIRONMENT=%q uv sync --frozen --no-dev --no-editable --reinstall-package pi-dictate-service %s --project %q\n' \
+      "$STAGED_VENV" "${UV_EXTRA[*]-}" "$SCRIPT_DIR"
   else
     uv venv --relocatable "$STAGED_VENV"
     UV_PROJECT_ENVIRONMENT="$STAGED_VENV" uv sync --frozen --no-dev --no-editable \
-      --reinstall-package pi-dictate-service --extra "$DEPENDENCY_PROFILE" --project "$SCRIPT_DIR"
+      --reinstall-package pi-dictate-service ${UV_EXTRA[@]+"${UV_EXTRA[@]}"} --project "$SCRIPT_DIR"
   fi
 }
 run_uv_sync
@@ -1095,12 +1176,54 @@ MODEL_REPLACED=false
 if [[ -n "$MODEL_SHA256_OVERRIDE" ]]; then
   EFFECTIVE_MODEL_SHA256="${MODEL_SHA256_OVERRIDE,,}"
 fi
-if [[ "$BACKEND" == local && -z "$MODEL_SOURCE" && -f "$CONFIG_PATH" ]]; then
+if [[ "$ADAPTER" == tinyasr ]]; then
+  EFFECTIVE_MODEL_SHA256="$TINYASR_MODEL_SHA256"
+elif [[ "$BACKEND" == local && -z "$MODEL_SOURCE" && -f "$CONFIG_PATH" && "${configured_adapter:-}" == "$ADAPTER" ]]; then
   existing_model_sha="$(read_config_model_sha)"
   [[ "$existing_model_sha" =~ ^[[:xdigit:]]{64}$ ]] && EFFECTIVE_MODEL_SHA256="${existing_model_sha,,}"
 fi
 
-if [[ "$BACKEND" == local ]]; then
+install_tinyasr() {
+  run mkdir -p "$MODEL_DIR"
+  run chmod 0700 "$MODEL_DIR"
+  if $DRY_RUN; then
+    printf '+ build %s@%s with cargo and install its library and en-ru-uk models in %q\n' \
+      "$TINYASR_REPOSITORY" "$TINYASR_REVISION" "$MODEL_DIR"
+    return
+  fi
+  if [[ -f "$MODEL_DIR/libtinyasr.so" && "$(cat "$MODEL_DIR/revision" 2>/dev/null)" == "$TINYASR_REVISION" ]] &&
+    printf '%s  %s\n' "$TINYASR_MODEL_SHA256" "$MODEL_PATH" "$TINYASR_VAD_SHA256" "$MODEL_DIR/silero_vad.onnx" |
+      sha256sum --check --quiet --status; then
+    printf 'Keeping existing verified TinyASR installation: %s\n' "$MODEL_DIR"
+    return
+  fi
+  command -v git >/dev/null || fail 'git is required to install tinyasr'
+  command -v cargo >/dev/null || fail 'cargo (Rust 1.85 or newer) is required to install tinyasr'
+  local source="$TRANSACTION_DIR/tinyasr" staged="$TRANSACTION_DIR/tinyasr-files" file
+  git init -q "$source"
+  git -C "$source" fetch -q --depth 1 "$TINYASR_REPOSITORY" "$TINYASR_REVISION"
+  git -C "$source" checkout -q FETCH_HEAD
+  CARGO_TARGET_DIR="$source/target" cargo rustc --quiet --release --features c-api --lib \
+    --crate-type cdylib --manifest-path "$source/Cargo.toml"
+  mkdir "$staged"
+  cp "$source/target/release/libtinyasr.so" "$source/LICENSE" "$staged/"
+  gunzip -c "$source/models/en-ru-uk.tzf.gz" > "$staged/en-ru-uk.tzf"
+  gunzip -c "$source/models/silero_vad.onnx.gz" > "$staged/silero_vad.onnx"
+  printf '%s\n' "$TINYASR_REVISION" > "$staged/revision"
+  printf '%s  %s\n' "$TINYASR_MODEL_SHA256" "$staged/en-ru-uk.tzf" \
+    "$TINYASR_VAD_SHA256" "$staged/silero_vad.onnx" | sha256sum --check --quiet
+  for file in "$staged"/*; do
+    # Rename into place so a running service never sees a partial file.
+    cp "$file" "$MODEL_DIR/.install.$$"
+    chmod 0400 "$MODEL_DIR/.install.$$"
+    mv -f "$MODEL_DIR/.install.$$" "$MODEL_DIR/$(basename -- "$file")"
+  done
+}
+
+if [[ "$ADAPTER" == tinyasr ]]; then
+  install_tinyasr
+  MODEL_REPLACED=true
+elif [[ "$BACKEND" == local ]]; then
   run mkdir -p "$MODEL_DIR" "$INSTALL_ROOT/config"
   run chmod 0700 "$MODEL_DIR" "$INSTALL_ROOT/config"
   model_is_reusable=false
@@ -1176,11 +1299,13 @@ if [[ "$BACKEND" == meta || "$BACKEND" == openai ]]; then
 fi
 
 if [[ "$BACKEND" == local ]]; then
+  export CONFIG_ADAPTER="$ADAPTER"
   export CONFIG_MODEL_REPLACED=0
   if $MODEL_REPLACED; then
     export CONFIG_MODEL_REPLACED=1
   fi
 fi
+export CONFIG_MODE="$MODE"
 write_config
 if ! $DRY_RUN; then
   validate_config "$CONFIG_PATH"

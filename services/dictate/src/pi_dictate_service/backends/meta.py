@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping
 
 from ..backend import (
     BackendDescriptor,
+    MAX_PARTIAL_CHARS,
     MAX_PROVIDER_EVENT_BYTES,
     ProviderError,
     QueuedCloudTurn,
@@ -157,6 +158,12 @@ class MetaTurn(QueuedCloudTurn):
             raise _meta_event_error(event)
         if event.get("type") == "transcript" and event.get("final") is True:
             return event
+        if event.get("type") == "transcript":
+            text_value = event.get("text", event.get("transcript"))
+            if isinstance(text_value, Mapping):
+                text_value = text_value.get("text")
+            if isinstance(text_value, str):
+                self._partial = text_value[-MAX_PARTIAL_CHARS:]
         # Partials, progress, endpointing, and diarization may be frequent.
         # Validate and discard them during capture instead of retaining an
         # unbounded session history for finish().

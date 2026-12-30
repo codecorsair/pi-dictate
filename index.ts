@@ -13,6 +13,8 @@ const MAX_DIAGNOSTIC_BYTES = 128;
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const WAVEFORM_BARS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
 const WAVEFORM_SAMPLES = 12;
+const PREVIEW_COLUMNS = 76;
+const PREVIEW_LINES = 3;
 
 type DictateState =
   | "idle"
@@ -95,6 +97,31 @@ function boundedText(value: string, maxBytes: number): string {
   return `${text}…`;
 }
 
+/** The last few lines of the live text, safe to draw in a terminal. */
+export function previewLines(text: string): string[] {
+  const words = text
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu, " ")
+    .split(" ")
+    .filter(Boolean);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    let rest = [...word];
+    if (line && [...line].length + 1 + rest.length > PREVIEW_COLUMNS) {
+      lines.push(line);
+      line = "";
+    }
+    // Scripts without spaces arrive as one very long "word".
+    while (rest.length > PREVIEW_COLUMNS) {
+      lines.push(rest.slice(0, PREVIEW_COLUMNS).join(""));
+      rest = rest.slice(PREVIEW_COLUMNS);
+    }
+    line = line ? `${line} ${rest.join("")}` : rest.join("");
+  }
+  if (line) lines.push(line);
+  return lines.slice(-PREVIEW_LINES);
+}
+
 export function createDictateExtension(options: DictateExtensionOptions = {}) {
   const socketFactory = options.socketFactory ?? nodeSocket;
   const socketPath = options.socketPath ?? DICTATE_SOCKET_PATH;
@@ -112,6 +139,8 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
     let nextId = 0;
     let resultDelivered = false;
     let audioLevels: number[] = [];
+    let previewShown = false;
+    let statusRealtime = false;
     let statusRequest: "hello" | "ping" | null = null;
     let statusRequestId: string | null = null;
     let statusBackend: string | null = null;
@@ -122,6 +151,13 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
 
     const setStatus = (status: string | undefined) => {
       activeContext?.ui.setStatus(STATUS_KEY, status);
+    };
+
+    // Optional: hosts without widgets still get the final transcript.
+    const setPreview = (lines: string[] | undefined) => {
+      if (!lines && !previewShown) return;
+      previewShown = lines !== undefined;
+      activeContext?.ui.setWidget?.(STATUS_KEY, lines);
     };
 
     const setListeningStatus = () => {
@@ -160,6 +196,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       statusRequestId = null;
       statusBackend = null;
       statusModel = null;
+      statusRealtime = false;
       statusReceiveBuffer = Buffer.alloc(0);
       if (current) closeSocket(current, forceClose);
     };
@@ -176,6 +213,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       audioLevels = [];
       state = "idle";
       setStatus(undefined);
+      setPreview(undefined);
       activeContext = null;
       if (current) closeSocket(current, forceClose);
     };
@@ -221,7 +259,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       }
     };
 
-    const send = (frame: Record<string, string | number>): boolean => {
+    const send = (frame: Record<string, string | number | boolean>): boolean => {
       if (!socket) return false;
       const encoded = `${JSON.stringify(frame)}\n`;
       if (utf8Bytes(encoded) - 1 > MAX_FRAME_BYTES) {
@@ -240,6 +278,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
 
     const sendGenerationCommand = (
       type: "start" | "stop" | "cancel",
+      extra: { partials?: true } = {},
     ): boolean => {
       if (!activeGenerationId || !negotiated) return false;
       return send({
@@ -247,6 +286,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
         type,
         requestId: newId(type),
         generationId: activeGenerationId,
+        ...extra,
       });
     };
 
@@ -320,7 +360,8 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
           return;
         }
         negotiated = true;
-        sendGenerationCommand("start");
+        // Only a service that offers live text accepts the request for it.
+        sendGenerationCommand("start", value.realtime === true ? { partials: true } : {});
         return;
       }
       if (!negotiated) {
@@ -369,6 +410,16 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
         }
         audioLevels = [...audioLevels.slice(1), value.level];
         setListeningStatus();
+        return;
+      }
+
+      if (value.type === "partial") {
+        if (typeof value.text !== "string" || state === "connecting") {
+          protocolError("partial transcript is invalid for the current state.");
+          return;
+        }
+        const lines = previewLines(value.text);
+        setPreview(lines.length ? lines : undefined);
         return;
       }
 
@@ -444,6 +495,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       }
       if (isBoundedDiagnostic(value.backend)) statusBackend = value.backend;
       if (isBoundedDiagnostic(value.model)) statusModel = value.model;
+      if (value.realtime === true) statusRealtime = true;
 
       if (statusRequest === "hello") {
         statusRequest = "ping";
@@ -463,9 +515,10 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       const backend = statusBackend ?? "unknown";
       const model = statusModel ?? "unknown";
       const context = statusContext;
+      const mode = statusRealtime ? "; live text: on" : "";
       closeStatusQuery();
       context?.ui.notify(
-        `Dictation backend: ${backend}; model: ${model}`,
+        `Dictation backend: ${backend}; model: ${model}${mode}`,
         "info",
       );
     };

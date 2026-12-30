@@ -6,7 +6,7 @@ Protocol version `2` uses UTF-8, newline-delimited JSON over one persistent Unix
 
 Clients must send `hello` or `hello_input` before any other request. A connection negotiates one version only. Terminal clients continue to use `hello` and the existing host-microphone flow without changes. The selected backend, provider credentials, coding dictionary, model paths, and provider wire events are host-service configuration. They never cross this protocol.
 
-The protocol is backend-neutral. The host service owns terminal-client microphone capture and the selected transcription backend. A broker can instead upload a clip captured on the client device; the service does not open its microphone for an uploaded clip. In local mode it runs the pinned NeMo/Parakeet adapter offline. In Meta and OpenAI modes it owns the provider WebSocket, key, PCM stream, partial hypotheses, and finalization. The Pi extension sees only state, level, result, error, cancellation, and bounded diagnostics.
+The protocol is backend-neutral. The host service owns terminal-client microphone capture and the selected transcription backend. A broker can instead upload a clip captured on the client device; the service does not open its microphone for an uploaded clip. In local mode it runs the pinned TinyASR or NeMo/Parakeet adapter offline. In Meta and OpenAI modes it owns the provider WebSocket, key, PCM stream, partial hypotheses, and finalization. The Pi extension sees only state, level, live text it asked for, result, error, cancellation, and bounded diagnostics.
 
 ## Limits and validation
 
@@ -16,6 +16,7 @@ The protocol is backend-neutral. The host service owns terminal-client microphon
 | `requestId` or `generationId` | 128 UTF-8 bytes |
 | `backend` or `model` diagnostic | 128 UTF-8 bytes |
 | Final transcript | 32,768 UTF-8 bytes |
+| Live text in a `partial` event | last 1,000 characters |
 | Error detail | 2,048 UTF-8 bytes |
 | Simultaneous client connections | 16 |
 | Pending output per client | 65,536 bytes |
@@ -71,9 +72,9 @@ The `/dictate-status` extension command uses a short-lived connection: it sends 
 {"version":2,"type":"start","requestId":"start-1","generationId":"generation-1"}
 ```
 
-Exact fields: `version`, `type`, `requestId`, `generationId`. The service accepts only one global generation. `start` prepares the selected backend before capture:
+Required fields: `version`, `type`, `requestId`, `generationId`. The optional boolean `partials` asks for `partial` events; send it only when `pong` reported `realtime: true`, because older services reject it. The service accepts only one global generation. `start` prepares the selected backend before capture:
 
-- local: load or reuse the checksum-verified NeMo/Parakeet model;
+- local: load or reuse the checksum-verified TinyASR or NeMo/Parakeet model, and with `partials` open a streaming TinyASR session;
 - Meta: connect to the fixed public endpoint, authenticate with the handshake frame, and wait for the session acknowledgement;
 - OpenAI: connect to the fixed Realtime transcription endpoint, wait for `session.created`, send session configuration, and wait for `session.updated`.
 
@@ -120,8 +121,10 @@ All service events contain `version`, `type`, and a bounded client-generated `re
 ### `pong`
 
 ```json
-{"version":2,"type":"pong","requestId":"hello-1","service":"pi-dictate","ready":false,"busy":false,"backend":"local","model":"nemo-parakeet"}
+{"version":2,"type":"pong","requestId":"hello-1","service":"pi-dictate","ready":false,"busy":false,"backend":"local","model":"tinyasr","realtime":true}
 ```
+
+`realtime` is present, and `true`, only when the configured mode is `realtime` and the backend can produce live text.
 
 `service` is the fixed service identifier. `ready` and `busy` are bounded booleans. `backend` and `model` are optional bounded diagnostics. No event reports key presence, file paths, provider URLs, network state, or raw provider responses.
 
@@ -142,6 +145,14 @@ The wire name `loading` is retained for compatibility. It means backend preparat
 ```
 
 While listening, the service emits at most ten `level` events per second. `level` is a finite number from `0` through `1`, derived from the recorder's current 100 ms RMS window on a logarithmic -60 dBFS to 0 dBFS scale. The event carries no PCM samples and stops before recorder shutdown begins. The recorder rate is selected by the host backend and is not exposed in the event.
+
+### `partial`
+
+```json
+{"version":2,"type":"partial","requestId":"start-1","generationId":"generation-1","text":"example te"}
+```
+
+Sent only to the owner of a generation started with `partials: true`, while it is listening, each time the live text changes. `text` replaces the previous one and may still change. It is a preview: a client must not treat it as a result, and should remove control characters before displaying it.
 
 ### `result`
 
@@ -188,7 +199,7 @@ The service must use only the public endpoint. It must not use the undocumented 
 
 ### OpenAI Realtime transcription
 
-The service uses `wss://api.openai.com/v1/realtime?intent=transcription` with `Authorization: Bearer <key>`. It waits for `session.created`, sends the GA nested `session.update` with `type: "transcription"`, the configured model, 24 kHz mono PCM16, and `turn_detection: null`, then waits for `session.updated`. Audio uses bounded base64 `input_audio_buffer.append` events. Stop commits only after recorder EOF and correlates `conversation.item.input_audio_transcription.completed` to the committed item. Delta and unmatched events are ignored.
+The service uses `wss://api.openai.com/v1/realtime?intent=transcription` with `Authorization: Bearer <key>`. It waits for `session.created`, sends the GA nested `session.update` with `type: "transcription"`, the configured model, 24 kHz mono PCM16, and `turn_detection: null`, then waits for `session.updated`. Audio uses bounded base64 `input_audio_buffer.append` events. Stop commits only after recorder EOF and correlates `conversation.item.input_audio_transcription.completed` to the committed item. Deltas feed the live text only, never the result; unmatched events are ignored.
 
 The default is `gpt-live-transcribe`. `gpt-transcribe` is the documented commit-oriented alternative. `whisper-1` is not silently used as a Realtime model. A credentialed live check on 03SEP2026 confirmed that `gpt-live-transcribe` accepts transcription `delay: "low"`; configuration permits `minimal`, `low`, `medium`, `high`, and `xhigh`, while omission keeps the provider default. See the [Realtime transcription guide](https://developers.openai.com/api/docs/guides/realtime-transcription), [WebSocket guide](https://developers.openai.com/api/docs/guides/realtime-websocket), and [`gpt-live-transcribe` model page](https://developers.openai.com/api/docs/models/gpt-live-transcribe).
 
@@ -196,7 +207,7 @@ The default is `gpt-live-transcribe`. `gpt-transcribe` is the documented commit-
 
 | Current state | Request or event | Outcome |
 | --- | --- | --- |
-| no generation | owner `start` | `loading`, then `listening`; a prepared backend may emit `listening` directly |
+| no generation | owner `start` | `loading`, then `listening`; a prepared backend may emit `listening` directly. With `partials`, `partial` events follow while listening |
 | no generation | `start_input` | `receiving`; no backend or recorder started |
 | any active generation | another `start` or `start_input` | `busy`; connection stays open |
 | `receiving` | owner `audio` | append validated samples; no acknowledgement |
@@ -222,7 +233,7 @@ The recorder command is selected by the host service and is otherwise fixed:
 pw-record --raw --format s16 --rate 16000 --channels 1 -
 ```
 
-The local adapter uses 16 kHz. Meta and OpenAI use 24 kHz. The service launches `pw-record` in its own process group, marks the generation stopping before SIGTERM, continuously drains bounded stdout and stderr, waits for pipe EOF and child close, and only then converts or finalizes. A shutdown timeout escalates to a process-group kill and fails the generation. The service creates no audio file.
+The local adapters use 16 kHz. Meta and OpenAI use 24 kHz. The service launches `pw-record` in its own process group, marks the generation stopping before SIGTERM, continuously drains bounded stdout and stderr, waits for pipe EOF and child close, and only then converts or finalizes. A shutdown timeout escalates to a process-group kill and fails the generation. The service creates no audio file.
 
 Cancellation and disconnect are delivery tombstones. They stop capture, close a provider turn where present, release application-owned buffers, and suppress every later final event. Cleanup is best effort and cannot authorize editor delivery.
 
@@ -236,4 +247,4 @@ Idle exit is suspended while receiving an upload, backend preparation, recording
 
 The service reads strict versioned host configuration at startup from `~/.config/pi-dictate/config.json` and reads only the selected backend's regular, mode-`0600`, service-owned credential file. Keys never appear in command lines, systemd environment variables, URLs, redirects, protocol frames, diagnostics, or logs. Pi has no configuration writer and no access to this directory.
 
-Local hardening denies IP networking and keeps the pinned runtime offline. Cloud hardening permits only `AF_UNIX`, `AF_INET`, and `AF_INET6` needed for provider DNS/TLS, while the base unit denies `bind()` and `listen()` so the service cannot create an inbound TCP listener. The service rejects a selected backend when the stamped network mode does not match the installed unit. Ambient `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` variables are cleared unless separately reviewed. The exact host install and switch operations are documented in [`extensions/dictate/README.md`](../../extensions/dictate/README.md).
+Local hardening denies IP networking and keeps the pinned runtime offline. Cloud hardening permits only `AF_UNIX`, `AF_INET`, and `AF_INET6` needed for provider DNS/TLS, while the base unit denies `bind()` and `listen()` so the service cannot create an inbound TCP listener. The service rejects a selected backend when the stamped network mode does not match the installed unit. Ambient `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` variables are cleared unless separately reviewed. The exact host install and switch operations are documented in [the README](../README.md).

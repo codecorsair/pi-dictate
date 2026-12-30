@@ -9,6 +9,7 @@ import {
   createDictateExtension,
   MAX_FRAME_BYTES,
   MAX_TRANSCRIPT_BYTES,
+  previewLines,
   PROTOCOL_VERSION,
   type DictateSocket,
 } from "./index.ts";
@@ -79,6 +80,7 @@ function createHarness() {
   const statuses: Array<string | undefined> = [];
   const notifications: Array<{ message: string; type?: string }> = [];
   const pasted: string[] = [];
+  const widgets: Array<string[] | undefined> = [];
   const context = {
     ui: {
       theme: {
@@ -88,6 +90,7 @@ function createHarness() {
       notify: (message: string, type?: string) =>
         notifications.push({ message, type }),
       pasteToEditor: (text: string) => pasted.push(text),
+      setWidget: (_key: string, lines: string[] | undefined) => widgets.push(lines),
     },
   } as unknown as ExtensionContext;
   const api = {
@@ -136,6 +139,7 @@ function createHarness() {
     statuses,
     notifications,
     pasted,
+    widgets,
     context,
     shortcut,
     command,
@@ -500,4 +504,47 @@ test("shutdown best-effort cancels, closes, clears status, and remains delivery-
   assert.equal(harness.statuses.at(-1), undefined);
   serviceFrame(socket, generationId, "result", { transcript: "never paste cleanup" });
   assert.deepEqual(harness.pasted, []);
+});
+
+test("asks for live text only from a service that offers it, and clears it with the result", async () => {
+  const harness = createHarness();
+  await harness.shortcut("alt+v")(harness.context);
+  const socket = harness.sockets[0];
+  assert.ok(socket);
+  socket.connect();
+  socket.frame({
+    version: PROTOCOL_VERSION,
+    type: "pong",
+    requestId: harness.sentFrames(socket)[0]?.requestId,
+    realtime: true,
+  });
+  const start = harness.sentFrames(socket)[1];
+  assert.equal(start?.partials, true);
+  const generationId = start?.generationId as string;
+
+  serviceFrame(socket, generationId, "state", { state: "listening" });
+  serviceFrame(socket, generationId, "partial", { text: "hello\u001b[2J there" });
+  assert.deepEqual(harness.widgets, [["hello [2J there"]]);
+  assert.deepEqual(harness.pasted, [], "live text never reaches the draft");
+
+  await harness.shortcut("alt+v")(harness.context);
+  serviceFrame(socket, generationId, "state", { state: "stopping" });
+  serviceFrame(socket, generationId, "state", { state: "transcribing" });
+  serviceFrame(socket, generationId, "result", { transcript: "hello there" });
+  assert.equal(harness.widgets.at(-1), undefined);
+  assert.deepEqual(harness.pasted, ["hello there"]);
+});
+
+test("a service without live text gets the plain start request", async () => {
+  const harness = createHarness();
+  const { socket } = await connectAndNegotiate(harness);
+  assert.equal("partials" in (harness.sentFrames(socket)[1] ?? {}), false);
+});
+
+test("live text keeps only its last lines, including text without spaces", () => {
+  const lines = previewLines(`${"word ".repeat(100)}end`);
+  assert.equal(lines.length, 3);
+  assert.ok(lines.every((line) => line.length <= 76));
+  assert.ok(lines.at(-1)?.endsWith("end"));
+  assert.equal(previewLines("字".repeat(500)).length, 3);
 });

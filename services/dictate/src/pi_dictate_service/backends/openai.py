@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping
 
 from ..backend import (
     BackendDescriptor,
+    MAX_PARTIAL_CHARS,
     MAX_PROVIDER_EVENT_BYTES,
     ProviderError,
     QueuedCloudTurn,
@@ -161,6 +162,10 @@ class OpenAITurn(QueuedCloudTurn):
             "conversation.item.input_audio_transcription.completed",
         }:
             return event
+        if event.get("type") == "conversation.item.input_audio_transcription.delta":
+            delta = event.get("delta")
+            if isinstance(delta, str):
+                self._partial = (self._partial + delta)[-MAX_PARTIAL_CHARS:]
         # Deltas and unrelated conversation events can be frequent. Validate
         # and discard them during capture rather than queueing session history.
         return RECEIVE_TIMEOUT

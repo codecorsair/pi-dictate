@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import os
 import subprocess
@@ -126,6 +127,97 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("Keeping existing coding dictionary", result.stdout)
             self.assertEqual(dictionary.read_text(encoding="utf-8"), "my private term\n")
+
+    def test_tinyasr_dry_run_builds_the_runtime_without_nemo(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [str(SCRIPT), "install", "--adapter", "tinyasr", "--dry-run"],
+                env={**os.environ, "HOME": directory},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("with cargo", result.stdout)
+            self.assertIn("models/tinyasr-en-ru-uk", result.stdout)
+            self.assertNotIn("--extra local", result.stdout)
+            self.assertNotIn("parakeet", result.stdout)
+
+    def dry_run(self, home: str, *arguments: str) -> str:
+        result = subprocess.run(
+            [str(SCRIPT), "install", *arguments, "--dry-run"],
+            env={**os.environ, "HOME": home},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_a_fresh_install_defaults_to_tinyasr(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIn("models/tinyasr-en-ru-uk", self.dry_run(directory))
+
+    def test_an_earlier_parakeet_archive_keeps_parakeet_without_a_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / ".local/share/pi-dictate/models/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3.nemo"
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"model")
+
+            output = self.dry_run(directory)
+
+            self.assertNotIn("tinyasr", output)
+            self.assertIn("--extra local", output)
+
+    def test_adapter_is_refused_for_cloud_backends(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            model = home / "model.nemo"
+            model.write_bytes(b"model")
+
+            result = self.run_installer(home, model, "--backend", "openai", "--adapter", "tinyasr")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only valid for the local backend", result.stderr)
+
+    def test_switching_adapters_replaces_the_model_but_keeps_shared_settings(self) -> None:
+        # Dry runs never write configuration, so run the installer's writer itself.
+        writer = SCRIPT.read_text(encoding="utf-8").split("write_config() {", 1)[1]
+        writer = writer.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+
+            def write(adapter: str) -> dict:
+                subprocess.run(
+                    ["python3", "-c", writer],
+                    env={
+                        **os.environ,
+                        "HOME": directory,
+                        "CONFIG_TO_WRITE": str(path),
+                        "CONFIG_BACKEND": "local",
+                        "CONFIG_ADAPTER": adapter,
+                        "CONFIG_MODE": "clip" if adapter == "tinyasr" else "",
+                        "CONFIG_MODEL_SHA256": ("a" if adapter == "tinyasr" else "b") * 64,
+                    },
+                    check=True,
+                )
+                written = json.loads(path.read_text(encoding="utf-8"))
+                modes.append(written["mode"])
+                return written["local"]
+
+            modes: list[str] = []
+
+            parakeet = write("nemo-parakeet")
+            tinyasr = write("tinyasr")
+            restored = write("nemo-parakeet")
+
+            self.assertTrue(tinyasr["modelPath"].endswith("en-ru-uk.tzf"))
+            self.assertEqual(tinyasr["modelSha256"], "a" * 64)
+            self.assertEqual(tinyasr["termsPath"], parakeet["termsPath"])
+            self.assertEqual(restored, parakeet)
+            # Realtime unless chosen otherwise, and a choice survives reinstalls.
+            self.assertEqual(modes, ["realtime", "clip", "clip"])
 
 
 if __name__ == "__main__":
