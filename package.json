@@ -18,6 +18,7 @@
     "LICENSE",
     "media",
     "docs/protocol.md",
+    "docs/parakeet-attribution.md",
     "services/dictate/.python-version",
     "services/dictate/coding-terms.txt",
     "services/dictate/pyproject.toml",
