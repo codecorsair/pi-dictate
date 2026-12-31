@@ -140,7 +140,7 @@ class InstallerTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("with cargo", result.stdout)
-            self.assertIn("models/tinyasr-en-ru-uk", result.stdout)
+            self.assertIn("models/tinyasr", result.stdout)
             self.assertNotIn("--extra local", result.stdout)
             self.assertNotIn("parakeet", result.stdout)
 
@@ -157,7 +157,11 @@ class InstallerTests(unittest.TestCase):
 
     def test_a_fresh_install_defaults_to_tinyasr(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            self.assertIn("models/tinyasr-en-ru-uk", self.dry_run(directory))
+            self.assertIn("models/tinyasr", self.dry_run(directory))
+
+    def test_a_language_choice_selects_its_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIn("download the fr-de language pack", self.dry_run(directory, "--language", "fr"))
 
     def test_an_earlier_parakeet_archive_keeps_parakeet_without_a_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -169,6 +173,19 @@ class InstallerTests(unittest.TestCase):
 
             self.assertNotIn("tinyasr", output)
             self.assertIn("--extra local", output)
+
+    def test_check_and_uninstall_refuse_install_only_options(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for arguments in (["check", "--mode", "clip"], ["uninstall", "--adapter", "tinyasr", "--dry-run"]):
+                result = subprocess.run(
+                    [str(SCRIPT), *arguments],
+                    env={**os.environ, "HOME": directory},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not valid for", result.stderr)
 
     def test_adapter_is_refused_for_cloud_backends(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -198,6 +215,8 @@ class InstallerTests(unittest.TestCase):
                         "CONFIG_BACKEND": "local",
                         "CONFIG_ADAPTER": adapter,
                         "CONFIG_MODE": "clip" if adapter == "tinyasr" else "",
+                        "CONFIG_LANGUAGE": "fr" if adapter == "tinyasr" else "",
+                        "CONFIG_TINYASR_PACK": "fr-de" if adapter == "tinyasr" else "",
                         "CONFIG_MODEL_SHA256": ("a" if adapter == "tinyasr" else "b") * 64,
                     },
                     check=True,
@@ -212,7 +231,9 @@ class InstallerTests(unittest.TestCase):
             tinyasr = write("tinyasr")
             restored = write("nemo-parakeet")
 
-            self.assertTrue(tinyasr["modelPath"].endswith("en-ru-uk.tzf"))
+            self.assertTrue(tinyasr["modelPath"].endswith("fr-de.tzf"))
+            self.assertEqual(tinyasr["language"], "fr")
+            self.assertNotIn("language", restored)
             self.assertEqual(tinyasr["modelSha256"], "a" * 64)
             self.assertEqual(tinyasr["termsPath"], parakeet["termsPath"])
             self.assertEqual(restored, parakeet)

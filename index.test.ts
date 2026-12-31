@@ -548,3 +548,60 @@ test("live text keeps only its last lines, including text without spaces", () =>
   assert.ok(lines.at(-1)?.endsWith("end"));
   assert.equal(previewLines("字".repeat(500)).length, 3);
 });
+
+async function chooseLanguage(harness: Harness, argument: string) {
+  await harness.command("dictate-language")(argument, harness.context as ExtensionCommandContext);
+  const socket = harness.sockets.at(-1);
+  assert.ok(socket);
+  socket.connect();
+  for (const index of [0, 1]) {
+    socket.frame({
+      version: PROTOCOL_VERSION,
+      type: "pong",
+      requestId: harness.sentFrames(socket)[index]?.requestId,
+      backend: "local",
+      model: "tinyasr",
+      language: "en",
+      languages: ["en", "fr", "zh-Hans"],
+    });
+  }
+}
+
+async function startFrame(harness: Harness) {
+  await harness.shortcut("alt+v")(harness.context);
+  const socket = harness.sockets.at(-1);
+  assert.ok(socket);
+  socket.connect();
+  socket.frame({
+    version: PROTOCOL_VERSION,
+    type: "pong",
+    requestId: harness.sentFrames(socket)[0]?.requestId,
+    languages: ["en", "fr", "zh-Hans"],
+  });
+  return harness.sentFrames(socket)[1];
+}
+
+test("a chosen language goes with each recording until it is reset to the default", async () => {
+  const harness = createHarness();
+  await chooseLanguage(harness, "FR");
+  assert.match(harness.notifications.at(-1)?.message ?? "", /this session: fr/);
+  assert.equal((await startFrame(harness))?.language, "fr");
+
+  await harness.shortcut("alt+n")(harness.context);
+  await chooseLanguage(harness, "default");
+  assert.equal("language" in ((await startFrame(harness)) ?? {}), false);
+});
+
+test("a language that is not installed is refused with the host command to add it", async () => {
+  const harness = createHarness();
+  await chooseLanguage(harness, "de");
+  assert.equal(harness.notifications.at(-1)?.type, "error");
+  assert.match(harness.notifications.at(-1)?.message ?? "", /install\.sh language add de/);
+  assert.equal("language" in ((await startFrame(harness)) ?? {}), false);
+});
+
+test("without an argument the language command lists what is installed", async () => {
+  const harness = createHarness();
+  await chooseLanguage(harness, "");
+  assert.match(harness.notifications.at(-1)?.message ?? "", /Installed: en, fr, zh-Hans/);
+});

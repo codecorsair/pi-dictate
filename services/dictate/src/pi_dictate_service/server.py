@@ -96,6 +96,7 @@ class _Generation:
     last_level_event_at: float | None = None
     upload: _Upload | None = None
     partials: bool = False
+    language: str | None = None
     last_partial: str = ""
 
 
@@ -205,7 +206,11 @@ class DictateServiceCore:
         return bool(getattr(self._backend, "ready", False))
 
     def _capabilities(self) -> dict[str, object]:
-        return {"realtime": True} if self._realtime else {}
+        capabilities: dict[str, object] = {"realtime": True} if self._realtime else {}
+        languages = getattr(self._backend, "languages", None)
+        if languages:
+            capabilities.update(language=getattr(self._backend, "language", None), languages=list(languages))
+        return capabilities
 
     def _diagnostics(self) -> dict[str, str]:
         descriptor = getattr(self._backend, "descriptor", None)
@@ -386,7 +391,11 @@ class DictateServiceCore:
         if self._active is not None or self._worker_kind is not None:
             self._request_error(client_id, request, "busy", "another generation is active")
             return
+        if request.language is not None and not getattr(self._backend, "languages", None):
+            self._request_error(client_id, request, "language_unavailable", "this backend has no selectable language")
+            return
         active = _Generation(client_id, request.generation_id, request.request_id, "loading")
+        active.language = request.language
         self._active = active
         active.partials = request.partials and self._realtime
         if request.type == "start_input":
@@ -437,7 +446,8 @@ class DictateServiceCore:
             start_turn = self._backend.start_turn
             if active.partials:
                 start_turn = getattr(self._backend, "start_live_turn", start_turn)
-            self._submit("prepare", active, start_turn)
+            options = () if active.language is None else (active.language,)
+            self._submit("prepare", active, start_turn, *options)
             return
         assert self._model is not None
         if not self._model_loaded:

@@ -97,6 +97,19 @@ function boundedText(value: string, maxBytes: number): string {
   return `${text}…`;
 }
 
+function isLanguageCode(value: unknown): value is string {
+  return isBoundedDiagnostic(value) && utf8Bytes(value) <= 32;
+}
+
+/** The installed code a person meant, ignoring case. */
+function matchLanguage(wanted: string, installed: readonly string[]): string | undefined {
+  const lower = wanted.toLowerCase();
+  return (
+    installed.find((code) => code.toLowerCase() === lower) ??
+    installed.find((code) => code.toLowerCase().startsWith(`${lower}-`))
+  );
+}
+
 /** The last few lines of the live text, safe to draw in a terminal. */
 export function previewLines(text: string): string[] {
   const words = text
@@ -141,6 +154,12 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
     let audioLevels: number[] = [];
     let previewShown = false;
     let statusRealtime = false;
+    let statusLanguage: string | null = null;
+    let statusLanguages: string[] = [];
+    // What /dictate-language is asking for; null when the query is for status.
+    let languageQuery: string | null = null;
+    // Chosen for this Pi process only; the host keeps the default.
+    let sessionLanguage: string | null = null;
     let statusRequest: "hello" | "ping" | null = null;
     let statusRequestId: string | null = null;
     let statusBackend: string | null = null;
@@ -163,6 +182,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
     const setListeningStatus = () => {
       if (!activeContext) return;
       const theme = activeContext.ui.theme;
+      const language = sessionLanguage ? ` (${sessionLanguage})` : "";
       const waveform = audioLevels
         .map(
           (level) =>
@@ -175,7 +195,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
         )
         .join("");
       setStatus(
-        `${theme.fg("error", "●")} ${theme.fg("dim", "listening")}  ${theme.fg("accent", waveform)}`,
+        `${theme.fg("error", "●")} ${theme.fg("dim", `listening${language}`)}  ${theme.fg("accent", waveform)}`,
       );
     };
 
@@ -197,6 +217,9 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       statusBackend = null;
       statusModel = null;
       statusRealtime = false;
+      statusLanguage = null;
+      statusLanguages = [];
+      languageQuery = null;
       statusReceiveBuffer = Buffer.alloc(0);
       if (current) closeSocket(current, forceClose);
     };
@@ -278,7 +301,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
 
     const sendGenerationCommand = (
       type: "start" | "stop" | "cancel",
-      extra: { partials?: true } = {},
+      extra: { partials?: true; language?: string } = {},
     ): boolean => {
       if (!activeGenerationId || !negotiated) return false;
       return send({
@@ -361,7 +384,14 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
         }
         negotiated = true;
         // Only a service that offers live text accepts the request for it.
-        sendGenerationCommand("start", value.realtime === true ? { partials: true } : {});
+        const extra: { partials?: true; language?: string } = {};
+        if (value.realtime === true) extra.partials = true;
+        if (sessionLanguage) {
+          // A service without selectable languages would reject the field.
+          if (Array.isArray(value.languages)) extra.language = sessionLanguage;
+          else sessionLanguage = null;
+        }
+        sendGenerationCommand("start", extra);
         return;
       }
       if (!negotiated) {
@@ -496,6 +526,8 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       if (isBoundedDiagnostic(value.backend)) statusBackend = value.backend;
       if (isBoundedDiagnostic(value.model)) statusModel = value.model;
       if (value.realtime === true) statusRealtime = true;
+      if (isLanguageCode(value.language)) statusLanguage = value.language;
+      if (Array.isArray(value.languages)) statusLanguages = value.languages.filter(isLanguageCode);
 
       if (statusRequest === "hello") {
         statusRequest = "ping";
@@ -516,11 +548,48 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       const model = statusModel ?? "unknown";
       const context = statusContext;
       const mode = statusRealtime ? "; live text: on" : "";
+      const language = sessionLanguage ?? statusLanguage;
+      const query = languageQuery;
+      const installed = statusLanguages;
+      const hostDefault = statusLanguage;
       closeStatusQuery();
-      context?.ui.notify(
-        `Dictation backend: ${backend}; model: ${model}${mode}`,
-        "info",
-      );
+      if (query === null) {
+        const suffix = language ? `; language: ${language}` : "";
+        context?.ui.notify(
+          `Dictation backend: ${backend}; model: ${model}${mode}${suffix}`,
+          "info",
+        );
+        return;
+      }
+      if (installed.length === 0) {
+        context?.ui.notify(`The ${model} model has no selectable language.`, "info");
+        return;
+      }
+      if (query === "") {
+        context?.ui.notify(
+          `Dictation language: ${language} (host default: ${hostDefault}). Installed: ${installed.join(", ")}. Add more on the host with: install.sh language add CODE`,
+          "info",
+        );
+        return;
+      }
+      if (query === "default") {
+        sessionLanguage = null;
+        context?.ui.notify(`Dictation language: ${hostDefault} (host default).`, "info");
+        return;
+      }
+      const chosen = matchLanguage(query, installed);
+      if (!chosen) {
+        context?.ui.notify(
+          boundedText(
+            `${query} is not installed. Installed: ${installed.join(", ")}. Add it on the host with: install.sh language add ${query}`,
+            MAX_ERROR_DETAIL_BYTES,
+          ),
+          "error",
+        );
+        return;
+      }
+      sessionLanguage = chosen;
+      context?.ui.notify(`Dictation language for this session: ${chosen}.`, "info");
     };
 
     const consumeFramedData = (
@@ -597,7 +666,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
         protocolError,
       );
 
-    const statusDictation = (ctx: ExtensionContext) => {
+    const statusDictation = (ctx: ExtensionContext, language: string | null = null) => {
       if (state !== "idle") {
         ctx.ui.notify("Dictation is active; status is unavailable.", "info");
         return;
@@ -605,6 +674,7 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
       if (statusSocket) return;
 
       statusContext = ctx;
+      languageQuery = language;
       statusRequest = "hello";
       statusRequestId = newId("status-hello");
       statusReceiveBuffer = Buffer.alloc(0);
@@ -709,6 +779,17 @@ export function createDictateExtension(options: DictateExtensionOptions = {}) {
     pi.registerCommand("dictate-status", {
       description: "Show the selected dictation backend",
       handler: async (_args, ctx) => statusDictation(ctx),
+    });
+    pi.registerCommand("dictate-language", {
+      description: "Show or choose the dictation language (a code, or default)",
+      handler: async (args, ctx) => {
+        const wanted = args.trim();
+        if (wanted && !isLanguageCode(wanted)) {
+          ctx.ui.notify("That is not a language code.", "error");
+          return;
+        }
+        statusDictation(ctx, wanted.toLowerCase() === "default" ? "default" : wanted);
+      },
     });
     pi.on("session_shutdown", async () => {
       closeStatusQuery(true);

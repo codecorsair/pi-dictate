@@ -72,7 +72,7 @@ The `/dictate-status` extension command uses a short-lived connection: it sends 
 {"version":2,"type":"start","requestId":"start-1","generationId":"generation-1"}
 ```
 
-Required fields: `version`, `type`, `requestId`, `generationId`. The optional boolean `partials` asks for `partial` events; send it only when `pong` reported `realtime: true`, because older services reject it. The service accepts only one global generation. `start` prepares the selected backend before capture:
+Required fields: `version`, `type`, `requestId`, `generationId`. The optional boolean `partials` asks for `partial` events; send it only when `pong` reported `realtime: true`, because older services reject it. The optional string `language` recognizes this one generation in another installed language; send it only when `pong` listed `languages`. A code that is not installed fails with `language_unavailable`. The service accepts only one global generation. `start` prepares the selected backend before capture:
 
 - local: load or reuse the checksum-verified TinyASR or NeMo/Parakeet model, and with `partials` open a streaming TinyASR session;
 - Meta: connect to the fixed public endpoint, authenticate with the handshake frame, and wait for the session acknowledgement;
@@ -124,7 +124,7 @@ All service events contain `version`, `type`, and a bounded client-generated `re
 {"version":2,"type":"pong","requestId":"hello-1","service":"pi-dictate","ready":false,"busy":false,"backend":"local","model":"tinyasr","realtime":true}
 ```
 
-`realtime` is present, and `true`, only when the configured mode is `realtime` and the backend can produce live text.
+`realtime` is present, and `true`, only when the configured mode is `realtime` and the backend can produce live text. `language` (the host default) and `languages` (the installed codes) are present only for backends with a selectable language, currently TinyASR.
 
 `service` is the fixed service identifier. `ready` and `busy` are bounded booleans. `backend` and `model` are optional bounded diagnostics. No event reports key presence, file paths, provider URLs, network state, or raw provider responses.
 
@@ -181,7 +181,7 @@ Stable codes include:
 - framing and schema: `malformed_json`, `frame_too_large`, `unsupported_version`, `invalid_request`;
 - session: `hello_required`, `busy`, `not_owner`, `generation_mismatch`, `invalid_state`;
 - recorder and audio: `recorder_spawn`, `recorder_exit`, `recorder_timeout`, `duration_limit`, `invalid_audio`, `upload_timeout`;
-- local preparation and output: `config_invalid`, `credentials_invalid`, `model_failure`, `transcript_too_large`;
+- local preparation and output: `config_invalid`, `credentials_invalid`, `language_unavailable`, `model_failure`, `transcript_too_large`;
 - Meta provider failures: bounded `meta_auth`, `meta_rate_limit`, `meta_timeout`, `meta_protocol`, `meta_premature_close`, or another stable `meta_*` code;
 - OpenAI provider failures: bounded `openai_auth`, `openai_rate_limit`, `openai_timeout`, `openai_protocol`, `openai_premature_close`, or another stable `openai_*` code.
 

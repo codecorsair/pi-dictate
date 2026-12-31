@@ -8,7 +8,7 @@ The small Pi extension talks to a same-user Unix socket. A separate host service
 
 ## Quick start: fully local on Linux
 
-Local transcription runs on the CPU with Telegram's [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR); no GPU is needed. You need Linux with PipeWire (`pw-record`), a systemd user session, `uv`, `git`, and Rust 1.85 or newer (`cargo`). The installer builds the TinyASR runtime from a pinned commit, which includes its models, so the first install needs network access. Transcription itself is offline. See [Backends](#backends) for Parakeet and the cloud providers.
+Local transcription runs on the CPU with Telegram's [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR); no GPU is needed. You need Linux with PipeWire (`pw-record`), a systemd user session, `uv`, `git`, and Rust 1.85 or newer (`cargo`). The installer builds the TinyASR runtime from a pinned commit and downloads one language pack from it, so the first install needs network access. Transcription itself is offline. See [Backends](#backends) for Parakeet and the cloud providers.
 
 1. Install the host service on the machine running Pi (or Pi Roam for its Host service mode). Run these commands as that user, not root. Keep the extracted files for later checks, changes, and uninstall.
 
@@ -53,7 +53,30 @@ OpenAI's `gpt-transcribe` is a supported commit-oriented alternative. It may sen
 
 A new install uses TinyASR. An existing installation keeps the adapter it has until you pass `--adapter`.
 
-TinyASR recognizes **English only** here, although its model pack also covers Russian and Ukrainian; Parakeet is multilingual. It uses at most 32 phrases from the coding dictionary as context biasing, with `boostAlpha` as the per-token bonus. See [TinyASR attribution](docs/tinyasr-attribution.md).
+TinyASR recognizes one [language](#languages-tinyasr) per recording, English by default; Parakeet detects its languages itself. TinyASR uses at most 32 phrases from the coding dictionary as context biasing, with `boostAlpha` as the per-token bonus. See [TinyASR attribution](docs/tinyasr-attribution.md).
+
+## Languages (TinyASR)
+
+The default install has the `en-ru-uk` pack. TinyASR offers 38 packs covering about 75 language codes, roughly 33 MB each. It never guesses the language: each recording is recognized in the one you chose.
+
+Download and set the default on the host:
+
+```sh
+./services/dictate/install.sh language list            # every pack, with what is installed
+./services/dictate/install.sh language add fr          # download the pack that has French (fr-de)
+./services/dictate/install.sh language default fr      # download if needed, and make it the default
+./services/dictate/install.sh language remove fr-de    # not the pack of the default
+```
+
+Switch in Pi, among installed languages:
+
+| Command | Effect |
+| --- | --- |
+| `/dictate-language` | Show the current language and the installed ones |
+| `/dictate-language fr` | Use French until this Pi process exits |
+| `/dictate-language default` | Return to the host default |
+
+Pi cannot download packs or change the host default: the service runs offline and Pi has no access to its configuration. Downloads come from the pinned TinyASR commit and are checked against checksums shipped with this package. Adding a language needs no restart; changing the default restarts the service. Audio uploaded by a client, such as Pi Roam's **Host service** mode, uses the host default.
 
 ## Realtime and clip modes
 
@@ -184,6 +207,7 @@ Upgrading from `@jbcode/pi-dictate@0.1.0`? Install the current package version w
 | `Alt+N` | Cancel the active generation |
 | `/dictate-cancel` | Cancel the active generation |
 | `/dictate-status` | Open a short read-only hello/ping connection and show backend/model diagnostics |
+| `/dictate-language [code]` | Show or choose the [language](#languages-tinyasr) for this session |
 
 Shortcuts use the public extension APIs supported by Pi and OMP. They work while the main editor has focus, not while a selector, confirmation, or custom modal owns input. If a modal opens after recording starts, a successful result still goes only to the main editor.
 
@@ -212,6 +236,7 @@ The service reads host-owned configuration at process startup. A representative 
   "idleSeconds": 3600,
   "local": {
     "adapter": "tinyasr",
+    "language": "en",
     "modelPath": "~/.local/share/pi-dictate/models/tinyasr-en-ru-uk/en-ru-uk.tzf",
     "modelSha256": "...",
     "termsPath": "~/.local/share/pi-dictate/config/coding-terms.txt",

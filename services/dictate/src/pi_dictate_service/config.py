@@ -17,6 +17,7 @@ import stat
 from typing import Any, Mapping
 import unicodedata
 
+from .languages import DEFAULT_LANGUAGE, canonical_code
 from .model import (
     MAX_CODING_TERMS,
     MAX_TERMS_FILE_BYTES,
@@ -37,7 +38,7 @@ MAX_PROVIDER_KEYWORDS_BYTES = 16 * 1024
 MAX_MODEL_BYTES = 128
 
 _CONFIG_FIELDS = frozenset({"version", "backend", "idleSeconds", "mode", "local", "meta", "openai"})
-_LOCAL_FIELDS = frozenset({"adapter", "modelPath", "modelSha256", "termsPath", "boostAlpha"})
+_LOCAL_FIELDS = frozenset({"adapter", "modelPath", "modelSha256", "termsPath", "boostAlpha", "language"})
 _META_FIELDS = frozenset({"model", "apiKeyFile", "termsPath", "languageBias"})
 # ``delay`` is intentionally not accepted until the conflicting OpenAI
 # documentation is resolved by a credentialed live spike. It must not be
@@ -62,6 +63,7 @@ class LocalConfig:
     model_sha256: str
     terms_path: Path
     boost_alpha: float
+    language: str = DEFAULT_LANGUAGE
 
 
 @dataclass(frozen=True)
@@ -180,7 +182,12 @@ def parse_config(value: Any, *, config_path: str | os.PathLike[str] | None = Non
             raise ConfigError("local.boostAlpha must be a finite number")
         if not 0 < float(boost) <= 10:
             raise ConfigError("local.boostAlpha is out of bounds")
-        local = LocalConfig(adapter, model_path, model_sha.lower(), terms_path, float(boost))
+        language = DEFAULT_LANGUAGE
+        if "language" in section:
+            language = canonical_code(_string(section.get("language"), "local.language"))
+            if adapter != "tinyasr" or language is None:
+                raise ConfigError("local.language must be a TinyASR language code")
+        local = LocalConfig(adapter, model_path, model_sha.lower(), terms_path, float(boost), language)
     elif backend == "meta":
         section = _section(value.get("meta"), "meta", _META_FIELDS)
         model = _string(section.get("model"), "meta.model")

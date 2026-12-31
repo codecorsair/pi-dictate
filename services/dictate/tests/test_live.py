@@ -3,9 +3,12 @@ from __future__ import annotations
 from array import array
 from concurrent.futures import Future
 import json
+from queue import Queue
 import time
 import unittest
 
+from pi_dictate_service.backends.meta import MetaTurn
+from pi_dictate_service.backends.openai import OpenAITurn
 from pi_dictate_service.config import ConfigError, parse_config
 from pi_dictate_service.protocol import ProtocolError, parse_request
 from pi_dictate_service.server import DictateServiceCore
@@ -61,6 +64,40 @@ class LiveTurnTests(unittest.TestCase):
         turn.cancel()
         wait(lambda: turn.cleanup_complete)
         self.assertEqual(library.freed, 1)
+
+
+class Transport:
+    def __init__(self) -> None:
+        self.incoming: Queue = Queue()
+
+    def send(self, _payload: object) -> None: ...
+
+    def recv(self, timeout: float | None = None) -> object:
+        return self.incoming.get(timeout=timeout)
+
+    def close(self) -> None: ...
+
+
+class CloudPartialTests(unittest.TestCase):
+    def turn(self, kind: type) -> tuple:
+        transport = Transport()
+        turn = kind(transport)
+        self.addCleanup(turn.cancel)
+        return transport, turn
+
+    def test_openai_deltas_accumulate(self) -> None:
+        transport, turn = self.turn(OpenAITurn)
+        for delta in ("Hello ", "world"):
+            transport.incoming.put({"type": "conversation.item.input_audio_transcription.delta", "delta": delta})
+        wait(lambda: turn.partial_text() == "Hello world")
+        self.assertIsNone(turn.poll_error())
+
+    def test_meta_partials_replace_each_other(self) -> None:
+        transport, turn = self.turn(MetaTurn)
+        for text in ("Hello", "Hello world"):
+            transport.incoming.put({"type": "transcript", "final": False, "text": text})
+        wait(lambda: turn.partial_text() == "Hello world")
+        self.assertIsNone(turn.poll_error())
 
 
 class Turn:

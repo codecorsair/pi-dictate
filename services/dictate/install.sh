@@ -7,7 +7,6 @@ MODEL_FILENAME="parakeet-tdt-0.6b-v3.nemo"
 # TinyASR: the runtime is built from, and the models are taken from, one commit.
 TINYASR_REPOSITORY="https://github.com/dkaraush/tinyasr.git"
 TINYASR_REVISION="c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
-TINYASR_MODEL_SHA256="78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69"
 TINYASR_VAD_SHA256="f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +23,8 @@ DROPIN_DIR="$UNIT_DIR/pi-dictate.service.d"
 DROPIN_PATH="$DROPIN_DIR/10-pi-dictate-network.conf"
 MODEL_DIR="$INSTALL_ROOT/models/parakeet-tdt-0.6b-v3"
 MODEL_PATH="$MODEL_DIR/$MODEL_FILENAME"
-TINYASR_DIR="$INSTALL_ROOT/models/tinyasr-en-ru-uk"
+TINYASR_DIR="$INSTALL_ROOT/models/tinyasr"
+LANGUAGE=""
 ADAPTER=""
 MODE=""
 DICTIONARY_SOURCE="$SCRIPT_DIR/coding-terms.txt"
@@ -46,12 +46,19 @@ Usage:
   install.sh configure --backend meta|openai --api-key-file PATH [--dry-run]
   install.sh configure --backend local [--adapter nemo-parakeet|tinyasr]
                        [--mode realtime|clip] [--model-source PATH --model-sha256 SHA256] [--dry-run]
+  install.sh configure --language CODE [--dry-run]
+  install.sh language list
+  install.sh language add|remove CODE|PACK...
+  install.sh language default CODE
   install.sh check
   install.sh uninstall [--purge-config] [--dry-run]
 
 The default install backend is local, with the tinyasr adapter: CPU only, built
 with git and cargo. The nemo-parakeet adapter needs an NVIDIA GPU. An existing
 installation keeps its adapter unless --adapter says otherwise.
+TinyASR recognizes one language per recording, English by default. "language
+add" downloads more (about 33 MB per pack); "language default" also switches the
+host to it. Pi can pick any installed one with /dictate-language.
 The default mode is realtime (live text while recording); clip transcribes only
 after recording stops, which is all nemo-parakeet can do.
 A cloud key must be supplied by path;
@@ -159,6 +166,49 @@ valid_backend() {
   esac
 }
 
+# Model files, and which pack serves a language, are the Python module's job.
+tinyasr_languages() {
+  local default="$1"
+  shift
+  PYTHONPATH="$SCRIPT_DIR/src" PYTHONDONTWRITEBYTECODE=1 python3 -m pi_dictate_service.languages \
+    "$TINYASR_DIR" "$default" "$@"
+}
+
+configured_language() {
+  [[ -f "$CONFIG_PATH" ]] || return 0
+  CONFIG_TO_READ="$CONFIG_PATH" python3 -c '
+import json, os
+try:
+    with open(os.environ["CONFIG_TO_READ"], "rb") as stream:
+        local = json.loads(stream.read(65537))["local"]
+    value = local.get("language", "en") if local["adapter"] == "tinyasr" else ""
+except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError):
+    value = ""
+print(value if isinstance(value, str) else "")
+'
+}
+
+if [[ "${1:-}" == language ]]; then
+  shift
+  language_action="${1:-list}"
+  (($# == 0)) || shift
+  case "$language_action" in
+    list)
+      tinyasr_languages "$(configured_language)" list
+      ;;
+    add|remove)
+      [[ -f "$TINYASR_DIR/libtinyasr.so" ]] || { printf 'TinyASR is not installed; run install.sh install first\n' >&2; exit 1; }
+      tinyasr_languages "$(configured_language)" "$language_action" "$@"
+      ;;
+    default)
+      (($# == 1)) || { printf 'language default requires one language code\n' >&2; exit 2; }
+      exec "$SCRIPT_DIR/install.sh" configure --language "$1"
+      ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  exit 0
+fi
+
 while (($#)); do
   case "$1" in
     install|configure|check|uninstall)
@@ -177,6 +227,11 @@ while (($#)); do
       (($#)) || fail '--adapter requires nemo-parakeet or tinyasr'
       ADAPTER="$1"
       [[ "$ADAPTER" == nemo-parakeet || "$ADAPTER" == tinyasr ]] || fail "Unsupported adapter: $ADAPTER"
+      ;;
+    --language)
+      shift
+      (($#)) || fail '--language requires a language code'
+      LANGUAGE="$1"
       ;;
     --mode)
       shift
@@ -205,6 +260,11 @@ while (($#)); do
   shift
 done
 
+if [[ "$ACTION" == check || "$ACTION" == uninstall ]]; then
+  [[ -z "$ADAPTER" ]] || fail "--adapter is not valid for $ACTION"
+  [[ -z "$MODE" ]] || fail "--mode is not valid for $ACTION"
+  [[ -z "$LANGUAGE" ]] || fail "--language is not valid for $ACTION"
+fi
 if [[ "$ACTION" == check ]]; then
   [[ -z "$BACKEND" ]] || fail '--backend is not valid for check'
   [[ -z "$MODEL_SOURCE" ]] || fail '--model-source is only valid for install'
@@ -282,7 +342,7 @@ if isinstance(idle, bool) or not isinstance(idle, int) or not 60 <= idle <= 8640
     raise SystemExit("Invalid pi-dictate configuration: idleSeconds must be an integer in bounds")
 
 schemas = {
-    "local": {"adapter", "modelPath", "modelSha256", "termsPath", "boostAlpha"},
+    "local": {"adapter", "modelPath", "modelSha256", "termsPath", "boostAlpha", "language"},
     "meta": {"model", "apiKeyFile", "termsPath", "languageBias"},
     "openai": {"model", "apiKeyFile", "prompt", "termsPath", "languages", "delay"},
 }
@@ -564,11 +624,7 @@ adapter = os.environ.get("CONFIG_ADAPTER") or section.get("adapter", "tinyasr")
 if backend == "local" and section.get("adapter", adapter) != adapter:
     # The model belongs to the adapter; keep only the shared settings.
     section = {key: section[key] for key in ("termsPath", "boostAlpha") if key in section}
-default_model = (
-    "~/.local/share/pi-dictate/models/tinyasr-en-ru-uk/en-ru-uk.tzf"
-    if adapter == "tinyasr"
-    else "~/.local/share/pi-dictate/models/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3.nemo"
-)
+default_model = "~/.local/share/pi-dictate/models/parakeet-tdt-0.6b-v3/parakeet-tdt-0.6b-v3.nemo"
 legacy_idle = os.environ.get("CONFIG_LEGACY_IDLE_SECONDS", "")
 config = {
     "version": 1,
@@ -619,6 +675,12 @@ else:
         }
         if delay is not None:
             section["delay"] = delay
+if backend == "local" and adapter == "tinyasr":
+    # The model is the pack of the default language.
+    pack = os.environ["CONFIG_TINYASR_PACK"]
+    section["language"] = os.environ["CONFIG_LANGUAGE"]
+    section["modelPath"] = f"~/.local/share/pi-dictate/models/tinyasr/{pack}.tzf"
+    section["modelSha256"] = model_sha
 config[backend] = section
 
 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -979,10 +1041,15 @@ if [[ "$BACKEND" == local ]]; then
 else
   [[ -z "$ADAPTER" ]] || fail '--adapter is only valid for the local backend'
 fi
+[[ -z "$LANGUAGE" || "$ADAPTER" == tinyasr ]] || fail '--language is only supported by the tinyasr adapter'
 if [[ "$ADAPTER" == tinyasr ]]; then
   [[ -z "$MODEL_SOURCE" ]] || fail '--model-source is not supported by the tinyasr adapter'
   MODEL_DIR="$TINYASR_DIR"
-  MODEL_PATH="$MODEL_DIR/en-ru-uk.tzf"
+  command -v python3 >/dev/null || fail 'python3 is required'
+  [[ -n "$LANGUAGE" ]] || LANGUAGE="$(configured_language)"
+  resolved="$(tinyasr_languages '' pack "${LANGUAGE:-en}")" || fail "Unsupported language: $LANGUAGE"
+  read -r LANGUAGE TINYASR_PACK TINYASR_PACK_SHA256 <<<"$resolved"
+  MODEL_PATH="$MODEL_DIR/$TINYASR_PACK.tzf"
 elif [[ "$BACKEND" == local && -f "$CONFIG_PATH" && "${configured_adapter:-}" == "$ADAPTER" ]]; then
   configured_model_path="$(read_config_model_path)"
   if [[ -n "$configured_model_path" ]]; then
@@ -1141,6 +1208,12 @@ if ! $DRY_RUN; then
   fi
   if [[ "$BACKEND" == local ]]; then
     snapshot_replace_only_file "$MODEL_PATH"
+    if [[ "$ADAPTER" == tinyasr ]]; then
+      # The library and its models change together, so they roll back together.
+      for file in libtinyasr.so silero_vad.onnx revision LICENSE; do
+        snapshot_replace_only_file "$MODEL_DIR/$file"
+      done
+    fi
   fi
   trap on_exit EXIT
 fi
@@ -1177,7 +1250,7 @@ if [[ -n "$MODEL_SHA256_OVERRIDE" ]]; then
   EFFECTIVE_MODEL_SHA256="${MODEL_SHA256_OVERRIDE,,}"
 fi
 if [[ "$ADAPTER" == tinyasr ]]; then
-  EFFECTIVE_MODEL_SHA256="$TINYASR_MODEL_SHA256"
+  EFFECTIVE_MODEL_SHA256="$TINYASR_PACK_SHA256"
 elif [[ "$BACKEND" == local && -z "$MODEL_SOURCE" && -f "$CONFIG_PATH" && "${configured_adapter:-}" == "$ADAPTER" ]]; then
   existing_model_sha="$(read_config_model_sha)"
   [[ "$existing_model_sha" =~ ^[[:xdigit:]]{64}$ ]] && EFFECTIVE_MODEL_SHA256="${existing_model_sha,,}"
@@ -1187,32 +1260,37 @@ install_tinyasr() {
   run mkdir -p "$MODEL_DIR"
   run chmod 0700 "$MODEL_DIR"
   if $DRY_RUN; then
-    printf '+ build %s@%s with cargo and install its library and en-ru-uk models in %q\n' \
-      "$TINYASR_REPOSITORY" "$TINYASR_REVISION" "$MODEL_DIR"
+    printf '+ build %s@%s with cargo in %q and download the %s language pack\n' \
+      "$TINYASR_REPOSITORY" "$TINYASR_REVISION" "$MODEL_DIR" "$TINYASR_PACK"
     return
   fi
-  if [[ -f "$MODEL_DIR/libtinyasr.so" && "$(cat "$MODEL_DIR/revision" 2>/dev/null)" == "$TINYASR_REVISION" ]] &&
-    printf '%s  %s\n' "$TINYASR_MODEL_SHA256" "$MODEL_PATH" "$TINYASR_VAD_SHA256" "$MODEL_DIR/silero_vad.onnx" |
-      sha256sum --check --quiet --status; then
-    printf 'Keeping existing verified TinyASR installation: %s\n' "$MODEL_DIR"
-    return
+  if [[ -f "$MODEL_DIR/libtinyasr.so" && "$(cat "$MODEL_DIR/revision" 2>/dev/null)" == "$TINYASR_REVISION" ]]; then
+    printf 'Keeping existing TinyASR runtime: %s\n' "$MODEL_DIR"
+  else
+    build_tinyasr
   fi
+  tinyasr_languages "$LANGUAGE" vad
+  tinyasr_languages "$LANGUAGE" add "$TINYASR_PACK"
+}
+
+build_tinyasr() {
   command -v git >/dev/null || fail 'git is required to install tinyasr'
   command -v cargo >/dev/null || fail 'cargo (Rust 1.85 or newer) is required to install tinyasr'
-  local source="$TRANSACTION_DIR/tinyasr" staged="$TRANSACTION_DIR/tinyasr-files" file
+  local cargo_version
+  cargo_version="$(cargo --version | awk '{print $2}')"
+  [[ "$(printf '%s\n' 1.85.0 "$cargo_version" | sort -V | head -n1)" == 1.85.0 ]] ||
+    fail "tinyasr needs Rust 1.85 or newer; found cargo $cargo_version (distribution packages are often older, see https://rustup.rs)"
+  local source="$TRANSACTION_DIR/tinyasr" file
+  # The repository holds over a gigabyte of models; fetch the sources only.
   git init -q "$source"
-  git -C "$source" fetch -q --depth 1 "$TINYASR_REPOSITORY" "$TINYASR_REVISION"
+  git -C "$source" remote add origin "$TINYASR_REPOSITORY"
+  git -C "$source" sparse-checkout set --no-cone '/*' '!/models/' '!/web/'
+  git -C "$source" fetch -q --depth 1 --filter=blob:none origin "$TINYASR_REVISION"
   git -C "$source" checkout -q FETCH_HEAD
   CARGO_TARGET_DIR="$source/target" cargo rustc --quiet --release --features c-api --lib \
     --crate-type cdylib --manifest-path "$source/Cargo.toml"
-  mkdir "$staged"
-  cp "$source/target/release/libtinyasr.so" "$source/LICENSE" "$staged/"
-  gunzip -c "$source/models/en-ru-uk.tzf.gz" > "$staged/en-ru-uk.tzf"
-  gunzip -c "$source/models/silero_vad.onnx.gz" > "$staged/silero_vad.onnx"
-  printf '%s\n' "$TINYASR_REVISION" > "$staged/revision"
-  printf '%s  %s\n' "$TINYASR_MODEL_SHA256" "$staged/en-ru-uk.tzf" \
-    "$TINYASR_VAD_SHA256" "$staged/silero_vad.onnx" | sha256sum --check --quiet
-  for file in "$staged"/*; do
+  printf '%s\n' "$TINYASR_REVISION" > "$source/revision"
+  for file in "$source/target/release/libtinyasr.so" "$source/LICENSE" "$source/revision"; do
     # Rename into place so a running service never sees a partial file.
     cp "$file" "$MODEL_DIR/.install.$$"
     chmod 0400 "$MODEL_DIR/.install.$$"
@@ -1306,6 +1384,7 @@ if [[ "$BACKEND" == local ]]; then
   fi
 fi
 export CONFIG_MODE="$MODE"
+export CONFIG_LANGUAGE="$LANGUAGE" CONFIG_TINYASR_PACK="${TINYASR_PACK:-}"
 write_config
 if ! $DRY_RUN; then
   validate_config "$CONFIG_PATH"

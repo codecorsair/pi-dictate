@@ -18,13 +18,19 @@ import threading
 from typing import Any, Sequence
 
 from .backend import ProviderError
+from .languages import (
+    DEFAULT_LANGUAGE,
+    PACKS,
+    VAD_FILENAME,
+    canonical_code,
+    installed_languages,
+    installed_packs,
+    pack_for,
+)
 from .model import load_coding_terms
 from .recorder import Capture
 
 LIBRARY_FILENAME = "libtinyasr.so"
-VAD_FILENAME = "silero_vad.onnx"
-# TinyASR recognizes one named language per pass; it never guesses.
-LANGUAGE = b"en"
 MAX_THREADS = 4
 FINISH_TIMEOUT_SECONDS = 120.0
 
@@ -34,6 +40,7 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     signatures = {
         "tinyasr_load_file": (pointer, [text, text, text, size]),
         "tinyasr_set_threads": (None, [pointer, u32]),
+        "tinyasr_free": (None, [pointer]),
         "tinyasr_file_new": (pointer, [pointer, text, u32, text, size]),
         "tinyasr_file_set_context": (None, [pointer, text, text, text, ctypes.c_float]),
         "tinyasr_file_push": (None, [pointer, pointer, size]),
@@ -54,7 +61,13 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
 
 
 class TinyAsrModel:
-    """Lazily load one pinned TinyASR model and transcribe whole recordings."""
+    """Lazily load pinned TinyASR packs, one at a time, for one language at a time.
+
+    ``model_path`` is the pack of the default language. Other packs installed
+    beside it can be chosen for a single recording. TinyASR never guesses the
+    language. The service runs one generation at a time, so switching packs
+    never frees a model that is in use.
+    """
 
     name = "tinyasr"
     sample_rate_hz = 16_000
@@ -67,6 +80,7 @@ class TinyAsrModel:
         expected_sha256: str,
         terms_path: str | os.PathLike[str] | None = None,
         boost_alpha: float = 1.0,
+        language: str = DEFAULT_LANGUAGE,
     ) -> None:
         path = Path(model_path).expanduser()
         try:
@@ -82,26 +96,57 @@ class TinyAsrModel:
         self._boost_alpha = boost_alpha
         self._library: ctypes.CDLL | None = None
         self._model: int | None = None
+        self.default_language = language
+        self._language = language
+        self._loaded_path: Path | None = None
+
+    @property
+    def languages(self) -> list[str]:
+        """Codes that can be chosen now; empty for a model outside the catalog."""
+        return installed_languages(self._model_path.parent)
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
 
-    def load(self) -> None:
-        if self._model is not None:
+    def _pack(self, language: str | None) -> tuple[str, Path, str]:
+        """The code, model file and checksum for a requested or the default language."""
+        if language is None or language.casefold() == self.default_language.casefold():
+            return self.default_language, self._model_path, self._expected_sha256
+        directory = self._model_path.parent
+        installed = installed_packs(directory)
+        code = canonical_code(language)
+        pack = pack_for(language, installed)
+        if code is None or pack not in installed:
+            raise ProviderError("language_unavailable", "that language is not installed on the host")
+        # A code in the loaded pack needs no reload.
+        if self._loaded_path is not None and code in PACKS.get(self._loaded_path.stem, ("", ()))[1]:
+            pack = self._loaded_path.stem
+        if pack == self._model_path.stem:
+            return code, self._model_path, self._expected_sha256
+        return code, directory / f"{pack}.tzf", PACKS[pack][0]
+
+    def load(self, language: str | None = None) -> None:
+        code, path, expected = self._pack(language)
+        if path == self._loaded_path:
+            self._language = code
             return
         try:
-            with self._model_path.open("rb") as model_file:
+            with path.open("rb") as model_file:
                 actual = hashlib.file_digest(model_file, "sha256").hexdigest()
-            if actual != self._expected_sha256:
+            if actual != expected:
                 raise ValueError("model checksum mismatch: expected the pinned TinyASR model")
-            library = _bind(ctypes.CDLL(str(self._model_path.with_name(LIBRARY_FILENAME))))
+            library = self._library or _bind(ctypes.CDLL(str(path.with_name(LIBRARY_FILENAME))))
         except (OSError, AttributeError) as error:
             raise ValueError("TinyASR model or library could not be read") from error
+        if self._model is not None:
+            # Free first: two packs at once would double the memory.
+            library.tinyasr_free(self._model)
+            self._model = self._loaded_path = None
         error_buffer = ctypes.create_string_buffer(512)
         model = library.tinyasr_load_file(
-            os.fsencode(self._model_path),
-            os.fsencode(self._model_path.with_name(VAD_FILENAME)),
+            os.fsencode(path),
+            os.fsencode(path.with_name(VAD_FILENAME)),
             error_buffer,
             len(error_buffer),
         )
@@ -110,6 +155,8 @@ class TinyAsrModel:
         library.tinyasr_set_threads(model, min(MAX_THREADS, os.cpu_count() or 1))
         self._library = library
         self._model = model
+        self._loaded_path = path
+        self._language = code
 
     def transcribe(self, samples: Sequence[float]) -> str:
         library = self._library
@@ -121,7 +168,7 @@ class TinyAsrModel:
         address, count = audio.buffer_info()
         error_buffer = ctypes.create_string_buffer(512)
         # Beam 0 is the library default (4).
-        recording = library.tinyasr_file_new(self._model, LANGUAGE, 0, error_buffer, len(error_buffer))
+        recording = library.tinyasr_file_new(self._model, self._language.encode("utf-8"), 0, error_buffer, len(error_buffer))
         if not recording:
             raise RuntimeError("TinyASR could not start: " + error_buffer.value.decode("utf-8", "replace"))
         words: list[str] = []
@@ -145,7 +192,7 @@ class TinyAsrModel:
         # Beam 0 is the library default. Low-CPU mode refreshes live text
         # greedily and keeps the full beam for finished sentences.
         session = library.tinyasr_session_new(
-            self._model, LANGUAGE, None, 0, 1, error_buffer, len(error_buffer)
+            self._model, self._language.encode("utf-8"), None, 0, 1, error_buffer, len(error_buffer)
         )
         if not session:
             raise RuntimeError("TinyASR could not start: " + error_buffer.value.decode("utf-8", "replace"))
