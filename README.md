@@ -206,7 +206,7 @@ Upgrading from `@jbcode/pi-dictate@0.1.0`? Install the current package version w
 | `Alt+V` | Start recording when idle; stop and transcribe while listening |
 | `Alt+N` | Cancel the active generation |
 | `/dictate-cancel` | Cancel the active generation |
-| `/dictate-status` | Open a short read-only hello/ping connection and show backend/model diagnostics |
+| `/dictate-status` | Open a short read-only hello/ping connection and show backend, model, live text and language |
 | `/dictate-language [code]` | Show or choose the [language](#languages-tinyasr) for this session |
 
 Shortcuts use the public extension APIs supported by Pi and OMP. They work while the main editor has focus, not while a selector, confirmation, or custom modal owns input. If a modal opens after recording starts, a successful result still goes only to the main editor.
@@ -220,7 +220,7 @@ stopping...
 transcribing...
 ```
 
-The waveform contains only bounded scalar level events. In realtime mode the last 1,000 characters of the live text also cross the socket, to clients that ask for them. Raw audio, provider events, and credentials never do. Preparation includes local model load or cloud connection and authentication, so recording does not begin until the selected backend is ready. `/dictate-status` reports only bounded backend and model names. It never reports paths, endpoints with query data, key state, or provider payloads.
+The waveform contains only bounded scalar level events. In realtime mode the last 1,000 characters of the live text also cross the socket, to clients that ask for them. Raw audio, provider events, and credentials never do. Preparation includes local model load or cloud connection and authentication, so recording does not begin until the selected backend is ready. `/dictate-status` reports only bounded backend and model names, whether live text is on, and the language. It never reports paths, endpoints with query data, key state, or provider payloads.
 
 Only one explicit, bounded final transcript for the active generation can change the editor. Live text is shown with control characters removed and is never inserted. Empty speech reports `No speech recognized.` without changing the editor. Cancellation, stale generations, disconnects, provider failures, and cleanup never paste text.
 
@@ -237,7 +237,7 @@ The service reads host-owned configuration at process startup. A representative 
   "local": {
     "adapter": "tinyasr",
     "language": "en",
-    "modelPath": "~/.local/share/pi-dictate/models/tinyasr-en-ru-uk/en-ru-uk.tzf",
+    "modelPath": "~/.local/share/pi-dictate/models/tinyasr/en-ru-uk.tzf",
     "modelSha256": "...",
     "termsPath": "~/.local/share/pi-dictate/config/coding-terms.txt",
     "boostAlpha": 1.0
@@ -329,7 +329,7 @@ The socket should be mode `0600` and owned by the current user. Run `/dictate-st
 
 ### Local PipeWire, model, or CUDA failure
 
-`nvidia-smi` and the CUDA notes below apply to `nemo-parakeet` only. For `tinyasr`, `install.sh check` verifies the model files and library, and `install.sh configure --backend local --adapter tinyasr` repairs them.
+`nvidia-smi` and the CUDA notes below apply to `nemo-parakeet` only. For `tinyasr`, `install.sh check` verifies the default language pack and the voice activity model and that the library is present. `install.sh configure --backend local --adapter tinyasr` downloads altered or missing models again; to rebuild the library as well, first delete `~/.local/share/pi-dictate/models/tinyasr/revision`.
 
 ```bash
 wpctl status

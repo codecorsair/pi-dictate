@@ -64,7 +64,7 @@ Exact fields: `version`, `type`, `requestId`. Like `hello`, this negotiates v2 a
 
 Exact fields: `version`, `type`, `requestId`. A successful hello is required first. The response is `pong` and may include `ready`, `busy`, `backend`, and `model`.
 
-The `/dictate-status` extension command uses a short-lived connection: it sends `hello`, waits for its `pong`, sends `ping`, reports the bounded backend/model fields from the ping response, and closes the connection. It never starts a generation or reveals configuration and credential state.
+The `/dictate-status` and `/dictate-language` extension commands each use a short-lived connection: it sends `hello`, waits for its `pong`, sends `ping`, reports the bounded backend/model fields from the ping response, with whether live text is on and the language, and closes the connection. It never starts a generation or reveals configuration and credential state.
 
 ### `start`
 
